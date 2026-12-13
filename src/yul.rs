@@ -53,7 +53,12 @@ pub enum Statement {
         cases: Vec<Case>,
     },
     YulFunctionDefinition(FunctionDefinition),
-    YulForLoop {},
+    YulForLoop {
+        pre: Block,
+        condition: Expression,
+        post: Block,
+        body: Block,
+    },
     YulBreak,
     YulContinue,
     YulLeave,

@@ -30,4 +30,19 @@ contract OpcodesTest {
             return(0x00, 0x100)
         }
     }
+
+    function testFuzz_Loop(uint256 a, uint256 b, uint256 c) public pure {
+        uint256 accumulator = b;
+        unchecked {
+            for (uint256 index = 0; index < a % 64; ++index) {
+                if (index == c % 8) continue;
+                accumulator = accumulator * 31 + index;
+                if (accumulator % 7 == 3) break;
+            }
+        }
+        assembly {
+            mstore(0x00, accumulator)
+            return(0x00, 0x20)
+        }
+    }
 }

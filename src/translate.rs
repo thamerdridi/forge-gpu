@@ -87,6 +87,8 @@ pub fn translate(deployed: &Object, selector: Selector) -> Result<String> {
         queued: BTreeSet::new(),
         pending: Vec::new(),
         temporaries: 0,
+        labels: 0,
+        loops: Vec::new(),
     };
     let mut body = String::new();
     translator.block(&deployed.code.block, &mut body)?;
@@ -115,6 +117,13 @@ fn collect_functions<'a>(
             Statement::YulBlock(block) | Statement::YulIf { body: block, .. } => {
                 collect_functions(block, functions)?
             }
+            Statement::YulForLoop {
+                pre, post, body, ..
+            } => {
+                for block in [pre, post, body] {
+                    collect_functions(block, functions)?;
+                }
+            }
             Statement::YulSwitch { cases, .. } => {
                 for case in cases {
                     collect_functions(&case.body, functions)?;
@@ -132,6 +141,8 @@ struct Translator<'a> {
     queued: BTreeSet<&'a str>,
     pending: Vec<&'a str>,
     temporaries: usize,
+    labels: usize,
+    loops: Vec<usize>,
 }
 
 impl<'a> Translator<'a> {
@@ -227,8 +238,32 @@ impl<'a> Translator<'a> {
             }
             Statement::YulSwitch { expression, cases } => self.switch(expression, cases, out)?,
             Statement::YulLeave => out.push_str("return;\n"),
-            Statement::YulForLoop {} | Statement::YulBreak | Statement::YulContinue => {
-                bail!("unsupported Yul statement: for loop")
+            Statement::YulForLoop {
+                pre,
+                condition,
+                post,
+                body,
+            } => {
+                self.labels += 1;
+                let label = self.labels;
+                // Variables declared in `pre` stay visible in the condition, body and `post`.
+                out.push_str("{\n");
+                for statement in &pre.statements {
+                    self.statement(statement, out)?;
+                }
+                out.push_str("for (;;) {\n");
+                let condition = self.expression(condition, out)?;
+                writeln!(out, "if (is_zero({condition})) break;")?;
+                self.loops.push(label);
+                self.block(body, out)?;
+                self.loops.pop();
+                writeln!(out, "continue_{label}:;")?;
+                self.block(post, out)?;
+                out.push_str("}\n}\n");
+            }
+            Statement::YulBreak => out.push_str("break;\n"),
+            Statement::YulContinue => {
+                writeln!(out, "goto continue_{};", self.loops.last().unwrap())?;
             }
         }
         Ok(())
@@ -451,7 +486,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn opcodes_match_the_evm() {
+    async fn outputs_match_the_evm() {
         let project = Project::load(Path::new("fixtures/arithmetic"))
             .await
             .unwrap();
@@ -477,6 +512,7 @@ mod tests {
         for signature in [
             "testFuzz_Arithmetic(uint256,uint256,uint256)",
             "testFuzz_Bitwise(uint256,uint256,uint256)",
+            "testFuzz_Loop(uint256,uint256,uint256)",
         ] {
             let selector = Selector::from_slice(&keccak256(signature)[..4]);
             let module = Module::compile(&translate(&deployed, selector).unwrap()).unwrap();
