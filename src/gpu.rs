@@ -14,7 +14,6 @@ const OUTPUT_CAPACITY: usize = 256;
 const MEMORY_CAPACITY: u32 = 1024;
 pub const STATUS_RETURN: u32 = 1;
 pub const STATUS_REVERT: u32 = 2;
-pub const STATUS_OVERFLOW: u32 = 3;
 
 /// Matches `CaseResult` in runtime/evm.cuh.
 #[repr(C)]

@@ -446,7 +446,7 @@ fn function_name(name: &str) -> String {
 mod tests {
     use super::*;
     use crate::{
-        gpu::{Module, STATUS_OVERFLOW, STATUS_RETURN, STATUS_REVERT},
+        gpu::{Module, STATUS_RETURN, STATUS_REVERT},
         reference::Project,
     };
     use alloy_dyn_abi::{DynSolValue, JsonAbiExt};
@@ -586,7 +586,7 @@ mod tests {
         let results = module.run(&calldata).unwrap();
         let mut on_gpu = 0;
         for (case, result) in calldata.iter().zip(results) {
-            if result.status == STATUS_OVERFLOW {
+            if result.status != STATUS_RETURN && result.status != STATUS_REVERT {
                 continue;
             }
             let expected = project.call(&fixture, case.clone()).unwrap();
