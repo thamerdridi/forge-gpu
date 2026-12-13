@@ -148,13 +148,18 @@ async fn main() -> eyre::Result<()> {
                     let passed = report.failures.is_empty() && report.rejected_too_many.is_none();
                     failed |= !passed;
                     println!(
-                        "  [{}] {signature} runs {} rejects {} gpu {} fallbacks {} failures {} (compile {:.2?}, gpu {:.2?}, replay {:.2?})",
+                        "  [{}] {signature} runs {} rejects {} gpu {} fallbacks {} failures {} ({} {:.2?}, gpu {:.2?}, replay {:.2?})",
                         if passed { "PASS" } else { "FAIL" },
                         report.accepted,
                         report.rejected,
                         report.on_gpu,
                         report.fallbacks,
                         report.failures.len(),
+                        if report.cache_hit {
+                            "cached"
+                        } else {
+                            "compile"
+                        },
                         report.compile_time,
                         report.gpu_time,
                         report.replay_time,

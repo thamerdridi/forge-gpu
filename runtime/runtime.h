@@ -32,7 +32,14 @@ typedef struct ForgeGpuBatch {
 static_assert(sizeof(ForgeGpuBatch) == 56);
 #endif
 
-int forge_gpu_module_create(const char* source, ForgeGpuModule** module, char* error, size_t error_capacity);
+// Writes the compilation target, for example "sm_86 nvrtc-12.0 --std=c++17". A cubin built for one
+// target string is valid for every device and toolkit with the same string.
+int forge_gpu_target(char* target, size_t target_capacity, char* error, size_t error_capacity);
+// Compiles source to a cubin. Release the cubin with forge_gpu_free.
+int forge_gpu_compile(const char* source, uint8_t** cubin, size_t* cubin_size, char* error, size_t error_capacity);
+void forge_gpu_free(uint8_t* cubin);
+int forge_gpu_module_load(const uint8_t* cubin, size_t cubin_size, ForgeGpuModule** module, char* error,
+                          size_t error_capacity);
 int forge_gpu_module_launch(ForgeGpuModule* module, const ForgeGpuBatch* batch, char* error, size_t error_capacity);
 void forge_gpu_module_destroy(ForgeGpuModule* module);
 

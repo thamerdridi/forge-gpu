@@ -60,22 +60,43 @@ struct DeviceBuffer {
     ~DeviceBuffer() { cuMemFree(pointer); }
 };
 
+const char* const COMPILE_OPTION = "--std=c++17";
+
+std::string architecture() {
+    CHECK(cuInit(0));
+    CUdevice device = 0;
+    CHECK(cuDeviceGet(&device, 0));
+    int major = 0;
+    int minor = 0;
+    CHECK(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device));
+    CHECK(cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device));
+    return "sm_" + std::to_string(major) + std::to_string(minor);
+}
+
 }  // namespace
 
-extern "C" int forge_gpu_module_create(const char* source, ForgeGpuModule** out, char* error, size_t error_capacity) {
+extern "C" int forge_gpu_target(char* target, size_t target_capacity, char* error, size_t error_capacity) {
     try {
-        CHECK(cuInit(0));
-        auto module = std::make_unique<ForgeGpuModule>();
-        CHECK(cuDeviceGet(&module->device, 0));
         int major = 0;
         int minor = 0;
-        CHECK(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, module->device));
-        CHECK(cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, module->device));
+        CHECK(nvrtcVersion(&major, &minor));
+        std::string value =
+            architecture() + " nvrtc-" + std::to_string(major) + "." + std::to_string(minor) + " " + COMPILE_OPTION;
+        if (value.size() >= target_capacity) throw std::runtime_error("target buffer too small");
+        std::memcpy(target, value.c_str(), value.size() + 1);
+        return FORGE_GPU_OK;
+    } catch (const std::exception& exception) {
+        return fail(exception, error, error_capacity);
+    }
+}
 
+extern "C" int forge_gpu_compile(const char* source, uint8_t** cubin, size_t* cubin_size, char* error,
+                                 size_t error_capacity) {
+    try {
         Program program;
         CHECK(nvrtcCreateProgram(&program.handle, source, "forge_gpu.cu", 0, nullptr, nullptr));
-        std::string architecture = "--gpu-architecture=sm_" + std::to_string(major) + std::to_string(minor);
-        const char* options[] = {architecture.c_str(), "--std=c++17"};
+        std::string gpu_architecture = "--gpu-architecture=" + architecture();
+        const char* options[] = {gpu_architecture.c_str(), COMPILE_OPTION};
         if (nvrtcCompileProgram(program.handle, 2, options) != NVRTC_SUCCESS) {
             size_t log_size = 0;
             CHECK(nvrtcGetProgramLogSize(program.handle, &log_size));
@@ -83,14 +104,29 @@ extern "C" int forge_gpu_module_create(const char* source, ForgeGpuModule** out,
             CHECK(nvrtcGetProgramLog(program.handle, log.data()));
             throw std::runtime_error("NVRTC compilation failed:\n" + log);
         }
-        size_t cubin_size = 0;
-        CHECK(nvrtcGetCUBINSize(program.handle, &cubin_size));
-        std::vector<char> cubin(cubin_size);
-        CHECK(nvrtcGetCUBIN(program.handle, cubin.data()));
+        CHECK(nvrtcGetCUBINSize(program.handle, cubin_size));
+        std::unique_ptr<uint8_t[]> bytes(new uint8_t[*cubin_size]);
+        CHECK(nvrtcGetCUBIN(program.handle, reinterpret_cast<char*>(bytes.get())));
+        *cubin = bytes.release();
+        return FORGE_GPU_OK;
+    } catch (const std::exception& exception) {
+        return fail(exception, error, error_capacity);
+    }
+}
 
+extern "C" void forge_gpu_free(uint8_t* cubin) { delete[] cubin; }
+
+extern "C" int forge_gpu_module_load(const uint8_t* cubin, size_t cubin_size, ForgeGpuModule** out, char* error,
+                                     size_t error_capacity) {
+    try {
+        CHECK(cuInit(0));
+        auto module = std::make_unique<ForgeGpuModule>();
+        CHECK(cuDeviceGet(&module->device, 0));
         CHECK(cuDevicePrimaryCtxRetain(&module->context, module->device));
         CHECK(cuCtxSetCurrent(module->context));
-        CHECK(cuModuleLoadData(&module->module, cubin.data()));
+        // cuModuleLoadData reads the ELF header for the size, so check the buffer holds one.
+        if (cubin_size < 64) throw std::runtime_error("truncated cubin");
+        CHECK(cuModuleLoadData(&module->module, cubin));
         CHECK(cuModuleGetFunction(&module->kernel, module->module, "forge_gpu_kernel"));
         CUdeviceptr case_size = 0;
         size_t case_size_bytes = 0;

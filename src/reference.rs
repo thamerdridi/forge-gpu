@@ -52,7 +52,8 @@ impl Project {
     }
 
     /// Returns every account of the post-setup state whose code is a project artifact, with the
-    /// immutable values found in its code. Other accounts with code are left to CPU replay.
+    /// immutable values found in its code, sorted by address. Other accounts with code are left
+    /// to CPU replay.
     pub fn contracts(&self, fixture: &Fixture) -> Result<Vec<Contract>> {
         let database = fixture.executor.backend().mem_db();
         let mut contracts = Vec::new();
@@ -96,6 +97,7 @@ impl Project {
                 }
             }
         }
+        contracts.sort_by_key(|contract| contract.address);
         Ok(contracts)
     }
 

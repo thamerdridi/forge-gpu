@@ -1,12 +1,16 @@
 //! Rust side of the C ABI in runtime/runtime.h.
 
 use crate::reference::Verdict;
-use alloy_primitives::Bytes;
+use alloy_primitives::{Bytes, hex, keccak256};
 use eyre::{Result, bail};
 use foundry_evm::{
     constants::MAGIC_ASSUME, decode::RevertDecoder, revm::interpreter::InstructionResult,
 };
-use std::ffi::{CStr, CString, c_char, c_int};
+use std::{
+    ffi::{CStr, CString, c_char, c_int},
+    fs,
+    path::Path,
+};
 
 const SCHEMA_VERSION: u32 = 2;
 const ERROR_CAPACITY: usize = 16 * 1024;
@@ -69,8 +73,23 @@ struct RawModule {
 }
 
 unsafe extern "C" {
-    fn forge_gpu_module_create(
+    fn forge_gpu_target(
+        target: *mut c_char,
+        target_capacity: usize,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> c_int;
+    fn forge_gpu_compile(
         source: *const c_char,
+        cubin: *mut *mut u8,
+        cubin_size: *mut usize,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> c_int;
+    fn forge_gpu_free(cubin: *mut u8);
+    fn forge_gpu_module_load(
+        cubin: *const u8,
+        cubin_size: usize,
         module: *mut *mut RawModule,
         error: *mut c_char,
         error_capacity: usize,
@@ -84,28 +103,106 @@ unsafe extern "C" {
     fn forge_gpu_module_destroy(module: *mut RawModule);
 }
 
+/// Converts a runtime status and its error buffer into a result.
+fn check(status: c_int, error: &[c_char]) -> Result<()> {
+    if status != 0 {
+        bail!(
+            unsafe { CStr::from_ptr(error.as_ptr()) }
+                .to_string_lossy()
+                .into_owned()
+        );
+    }
+    Ok(())
+}
+
+/// The architecture, NVRTC version and options that a cubin is built for.
+pub fn target() -> Result<String> {
+    let mut target = vec![0 as c_char; 256];
+    let mut error = vec![0 as c_char; ERROR_CAPACITY];
+    let status = unsafe {
+        forge_gpu_target(
+            target.as_mut_ptr(),
+            target.len(),
+            error.as_mut_ptr(),
+            error.len(),
+        )
+    };
+    check(status, &error)?;
+    Ok(unsafe { CStr::from_ptr(target.as_ptr()) }
+        .to_string_lossy()
+        .into_owned())
+}
+
+fn compile(source: &str) -> Result<Vec<u8>> {
+    let source = CString::new(source)?;
+    let mut cubin = std::ptr::null_mut();
+    let mut size = 0;
+    let mut error = vec![0 as c_char; ERROR_CAPACITY];
+    let status = unsafe {
+        forge_gpu_compile(
+            source.as_ptr(),
+            &mut cubin,
+            &mut size,
+            error.as_mut_ptr(),
+            error.len(),
+        )
+    };
+    check(status, &error)?;
+    let bytes = unsafe { std::slice::from_raw_parts(cubin, size) }.to_vec();
+    unsafe { forge_gpu_free(cubin) };
+    Ok(bytes)
+}
+
 pub struct Module(*mut RawModule);
 
 impl Module {
     pub fn compile(source: &str) -> Result<Self> {
-        let source = CString::new(source)?;
+        Self::load(&compile(source)?)
+    }
+
+    /// Loads the module of `source` from the cache directory, or compiles and publishes it.
+    /// Returns true on a cache hit. A file is the Keccak hash of the cubin, then the cubin. It
+    /// appears under its final name only once complete, so concurrent builds never read a
+    /// partial file. A file that fails its checksum or fails to load is rebuilt once.
+    pub fn cached(source: &str, directory: &Path) -> Result<(Self, bool)> {
+        let key = keccak256(
+            [
+                &SCHEMA_VERSION.to_le_bytes(),
+                target()?.as_bytes(),
+                &[0],
+                source.as_bytes(),
+            ]
+            .concat(),
+        );
+        let path = directory.join(format!("{}.cubin", hex::encode(key)));
+        if let Ok(bytes) = fs::read(&path)
+            && bytes.len() > 32
+            && keccak256(&bytes[32..]) == bytes[..32]
+            && let Ok(module) = Self::load(&bytes[32..])
+        {
+            return Ok((module, true));
+        }
+        let cubin = compile(source)?;
+        fs::create_dir_all(directory)?;
+        let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+        fs::write(&temporary, [keccak256(&cubin).as_slice(), &cubin].concat())?;
+        fs::rename(&temporary, &path)?;
+        Ok((Self::load(&cubin)?, false))
+    }
+
+    fn load(cubin: &[u8]) -> Result<Self> {
         let mut module = std::ptr::null_mut();
         let mut error = vec![0 as c_char; ERROR_CAPACITY];
         let status = unsafe {
-            forge_gpu_module_create(
-                source.as_ptr(),
+            forge_gpu_module_load(
+                cubin.as_ptr(),
+                cubin.len(),
                 &mut module,
                 error.as_mut_ptr(),
                 error.len(),
             )
         };
-        if status != 0 {
-            bail!(
-                unsafe { CStr::from_ptr(error.as_ptr()) }
-                    .to_string_lossy()
-                    .into_owned()
-            );
-        }
+        check(status, &error)?;
         Ok(Self(module))
     }
 
@@ -138,13 +235,7 @@ impl Module {
         let mut error = vec![0 as c_char; ERROR_CAPACITY];
         let status =
             unsafe { forge_gpu_module_launch(self.0, &batch, error.as_mut_ptr(), error.len()) };
-        if status != 0 {
-            bail!(
-                unsafe { CStr::from_ptr(error.as_ptr()) }
-                    .to_string_lossy()
-                    .into_owned()
-            );
-        }
+        check(status, &error)?;
         Ok(results)
     }
 }
@@ -152,5 +243,36 @@ impl Module {
 impl Drop for Module {
     fn drop(&mut self) {
         unsafe { forge_gpu_module_destroy(self.0) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_rebuilds_a_corrupted_module() {
+        let source = format!(
+            "{}\n__device__ void forge_gpu_test(Context& ctx) {{}}\n__device__ bool run_contract(Context& ctx) {{ return false; }}\n",
+            include_str!("../runtime/evm.cuh")
+        );
+        let directory =
+            std::env::temp_dir().join(format!("forge-gpu-cache-{}", std::process::id()));
+        assert!(!Module::cached(&source, &directory).unwrap().1);
+        assert!(Module::cached(&source, &directory).unwrap().1);
+        let path = fs::read_dir(&directory)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut bytes = fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(&path, bytes).unwrap();
+        assert!(!Module::cached(&source, &directory).unwrap().1);
+        assert!(Module::cached(&source, &directory).unwrap().1);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        fs::remove_dir_all(directory).unwrap();
     }
 }

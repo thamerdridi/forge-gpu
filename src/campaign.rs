@@ -39,6 +39,8 @@ pub struct Report {
     /// Why the test runs without GPU kernel, when it does.
     pub cpu_only: Option<String>,
     #[serde(skip)]
+    pub cache_hit: bool,
+    #[serde(skip)]
     pub compile_time: Duration,
     #[serde(skip)]
     pub gpu_time: Duration,
@@ -92,11 +94,16 @@ pub fn run(
 ) -> Result<Report> {
     let mut report = Report::default();
     let started = Instant::now();
+    let config = &project.runner.tcfg.config;
+    let cache = config.root.join(&config.cache_path).join("forge-gpu");
     let module = translate(contracts, fixture.address, function.selector())
-        .and_then(|source| Module::compile(&source));
+        .and_then(|source| Module::cached(&source, &cache));
     report.compile_time = started.elapsed();
     let module = match module {
-        Ok(module) => Some(module),
+        Ok((module, cache_hit)) => {
+            report.cache_hit = cache_hit;
+            Some(module)
+        }
         Err(error) => {
             report.cpu_only = Some(error.to_string());
             None
