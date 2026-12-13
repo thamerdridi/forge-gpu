@@ -1,4 +1,6 @@
 // EVM semantics for generated Forge-GPU kernels. One thread runs one case.
+// Large builtins are __noinline__: inlining them at every call site makes NVRTC compilation ten
+// times slower.
 
 typedef unsigned char u8;
 typedef unsigned int u32;
@@ -215,7 +217,7 @@ __device__ Word evm_not(Word value) {
     return value;
 }
 
-__device__ Word evm_shl(Word shift, Word value) {
+__device__ __noinline__ Word evm_shl(Word shift, Word value) {
     Word result = word_zero();
     if (!fits_u32(shift) || shift.limb[0] >= 256) return result;
     int limbs = shift.limb[0] / 32;
@@ -227,7 +229,7 @@ __device__ Word evm_shl(Word shift, Word value) {
     return result;
 }
 
-__device__ Word evm_shr(Word shift, Word value) {
+__device__ __noinline__ Word evm_shr(Word shift, Word value) {
     Word result = word_zero();
     if (!fits_u32(shift) || shift.limb[0] >= 256) return result;
     int limbs = shift.limb[0] / 32;
@@ -246,7 +248,7 @@ __device__ Word negate(const Word& value) { return evm_sub(word_zero(), value); 
 __device__ Word absolute(const Word& value) { return is_negative(value) ? negate(value) : value; }
 
 // Product of all limbs. The result has 16 limbs.
-__device__ void multiply_wide(const Word& left, const Word& right, u32* product) {
+__device__ __noinline__ void multiply_wide(const Word& left, const Word& right, u32* product) {
     for (int index = 0; index < 16; ++index) product[index] = 0;
     for (int left_index = 0; left_index < 8; ++left_index) {
         u64 carry = 0;
@@ -261,7 +263,7 @@ __device__ void multiply_wide(const Word& left, const Word& right, u32* product)
 
 // Bit-serial long division of a numerator with `limbs` limbs by a nonzero divisor. The quotient
 // keeps its low 256 bits, which is exact whenever the numerator has at most 8 limbs.
-__device__ void divide(const u32* numerator, int limbs, const Word& divisor, Word& quotient, Word& remainder) {
+__device__ __noinline__ void divide(const u32* numerator, int limbs, const Word& divisor, Word& quotient, Word& remainder) {
     quotient = word_zero();
     remainder = word_zero();
     for (int bit = limbs * 32 - 1; bit >= 0; --bit) {
@@ -275,7 +277,7 @@ __device__ void divide(const u32* numerator, int limbs, const Word& divisor, Wor
     }
 }
 
-__device__ Word evm_mul(Word left, Word right) {
+__device__ __noinline__ Word evm_mul(Word left, Word right) {
     u32 product[16];
     multiply_wide(left, right, product);
     Word result;
@@ -283,33 +285,33 @@ __device__ Word evm_mul(Word left, Word right) {
     return result;
 }
 
-__device__ Word evm_div(Word left, Word right) {
+__device__ __noinline__ Word evm_div(Word left, Word right) {
     Word quotient, remainder;
     if (is_zero(right)) return word_zero();
     divide(left.limb, 8, right, quotient, remainder);
     return quotient;
 }
 
-__device__ Word evm_mod(Word left, Word right) {
+__device__ __noinline__ Word evm_mod(Word left, Word right) {
     Word quotient, remainder;
     if (is_zero(right)) return word_zero();
     divide(left.limb, 8, right, quotient, remainder);
     return remainder;
 }
 
-__device__ Word evm_sdiv(Word left, Word right) {
+__device__ __noinline__ Word evm_sdiv(Word left, Word right) {
     if (is_zero(right)) return word_zero();
     Word quotient = evm_div(absolute(left), absolute(right));
     return is_negative(left) != is_negative(right) ? negate(quotient) : quotient;
 }
 
-__device__ Word evm_smod(Word left, Word right) {
+__device__ __noinline__ Word evm_smod(Word left, Word right) {
     if (is_zero(right)) return word_zero();
     Word remainder = evm_mod(absolute(left), absolute(right));
     return is_negative(left) ? negate(remainder) : remainder;
 }
 
-__device__ Word evm_addmod(Word left, Word right, Word modulus) {
+__device__ __noinline__ Word evm_addmod(Word left, Word right, Word modulus) {
     if (is_zero(modulus)) return word_zero();
     u32 sum[9];
     u64 carry = 0;
@@ -324,7 +326,7 @@ __device__ Word evm_addmod(Word left, Word right, Word modulus) {
     return remainder;
 }
 
-__device__ Word evm_mulmod(Word left, Word right, Word modulus) {
+__device__ __noinline__ Word evm_mulmod(Word left, Word right, Word modulus) {
     if (is_zero(modulus)) return word_zero();
     u32 product[16];
     multiply_wide(left, right, product);
@@ -333,7 +335,7 @@ __device__ Word evm_mulmod(Word left, Word right, Word modulus) {
     return remainder;
 }
 
-__device__ Word evm_exp(Word base, Word exponent) {
+__device__ __noinline__ Word evm_exp(Word base, Word exponent) {
     Word result = word_from_u32(1);
     for (int bit = 255; bit >= 0; --bit) {
         result = evm_mul(result, result);
@@ -342,7 +344,7 @@ __device__ Word evm_exp(Word base, Word exponent) {
     return result;
 }
 
-__device__ Word evm_sar(Word shift, Word value) {
+__device__ __noinline__ Word evm_sar(Word shift, Word value) {
     bool negative = is_negative(value);
     if (!fits_u32(shift) || shift.limb[0] >= 256) return negative ? evm_not(word_zero()) : word_zero();
     Word result = evm_shr(shift, value);
@@ -350,7 +352,7 @@ __device__ Word evm_sar(Word shift, Word value) {
     return result;
 }
 
-__device__ Word evm_signextend(Word size, Word value) {
+__device__ __noinline__ Word evm_signextend(Word size, Word value) {
     if (!fits_u32(size) || size.limb[0] >= 31) return value;
     u32 bit = size.limb[0] * 8 + 7;
     Word mask = evm_sub(evm_shl(word_from_u32(bit + 1), word_from_u32(1)), word_from_u32(1));
@@ -373,7 +375,7 @@ __device__ void evm_unsupported(Context& ctx) { halt(ctx, STATUS_UNSUPPORTED); }
 
 // Expands memory to cover [offset, offset + size) and zeroes newly visible bytes. A zero-size
 // access never expands memory, whatever its offset.
-__device__ bool memory_range(Context& ctx, const Word& offset, u32 size, u32& start) {
+__device__ __noinline__ bool memory_range(Context& ctx, const Word& offset, u32 size, u32& start) {
     start = 0;
     if (size == 0) return true;
     u64 rounded = ((u64)offset.limb[0] + size + 31) / 32 * 32;
@@ -395,7 +397,7 @@ __device__ bool memory_size_operand(Context& ctx, const Word& size, u32& result)
     return false;
 }
 
-__device__ void evm_mstore(Context& ctx, Word offset, Word value) {
+__device__ __noinline__ void evm_mstore(Context& ctx, Word offset, Word value) {
     u32 start;
     if (!memory_range(ctx, offset, 32, start)) return;
     for (int index = 0; index < 32; ++index) {
@@ -403,7 +405,7 @@ __device__ void evm_mstore(Context& ctx, Word offset, Word value) {
     }
 }
 
-__device__ void evm_mload(Context& ctx, Word offset, Word& result) {
+__device__ __noinline__ void evm_mload(Context& ctx, Word offset, Word& result) {
     u32 start;
     if (!memory_range(ctx, offset, 32, start)) return;
     result = word_zero();
@@ -412,7 +414,7 @@ __device__ void evm_mload(Context& ctx, Word offset, Word& result) {
     }
 }
 
-__device__ void evm_calldataload(Context& ctx, Word offset, Word& result) {
+__device__ __noinline__ void evm_calldataload(Context& ctx, Word offset, Word& result) {
     result = word_zero();
     if (!fits_u32(offset)) return;
     for (int index = 0; index < 32; ++index) {
@@ -436,7 +438,7 @@ __constant__ int KECCAK_LANES[24] = {10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4,
 
 __device__ u64 rotate_left(u64 value, int shift) { return (value << shift) | (value >> (64 - shift)); }
 
-__device__ void keccak_permute(u64* state) {
+__device__ __noinline__ void keccak_permute(u64* state) {
     u64 columns[5];
     for (int round = 0; round < 24; ++round) {
         for (int column = 0; column < 5; ++column) {
@@ -465,7 +467,7 @@ __device__ void keccak_permute(u64* state) {
 }
 
 // Ethereum Keccak-256 with rate 136 and the original 0x01 padding.
-__device__ Word keccak(const u8* data, u32 length) {
+__device__ __noinline__ Word keccak(const u8* data, u32 length) {
     u64 state[25] = {0};
     u32 offset = 0;
     for (; length - offset >= 136; offset += 136) {
@@ -485,7 +487,7 @@ __device__ Word keccak(const u8* data, u32 length) {
     return result;
 }
 
-__device__ void evm_keccak256(Context& ctx, Word offset, Word size, Word& result) {
+__device__ __noinline__ void evm_keccak256(Context& ctx, Word offset, Word size, Word& result) {
     u32 length, start;
     if (!memory_size_operand(ctx, size, length) || !memory_range(ctx, offset, length, start)) return;
     result = keccak(ctx.memory + start, length);
@@ -496,7 +498,7 @@ __device__ void evm_mstore8(Context& ctx, Word offset, Word value) {
     if (memory_range(ctx, offset, 1, start)) ctx.memory[start] = (u8)value.limb[0];
 }
 
-__device__ void evm_calldatacopy(Context& ctx, Word destination, Word offset, Word size) {
+__device__ __noinline__ void evm_calldatacopy(Context& ctx, Word destination, Word offset, Word size) {
     u32 length, start;
     if (!memory_size_operand(ctx, size, length) || !memory_range(ctx, destination, length, start)) return;
     for (u32 index = 0; index < length; ++index) {
@@ -505,7 +507,7 @@ __device__ void evm_calldatacopy(Context& ctx, Word destination, Word offset, Wo
     }
 }
 
-__device__ void evm_mcopy(Context& ctx, Word destination, Word source, Word size) {
+__device__ __noinline__ void evm_mcopy(Context& ctx, Word destination, Word source, Word size) {
     u32 length, target, origin;
     if (!memory_size_operand(ctx, size, length) || !memory_range(ctx, source, length, origin) ||
         !memory_range(ctx, destination, length, target)) {
@@ -522,7 +524,7 @@ __device__ void evm_calldatasize(Context& ctx, Word& result) { result = word_fro
 
 __device__ void evm_callvalue(Context& ctx, Word& result) { result = word_zero(); }
 
-__device__ void finish(Context& ctx, u32 status, const Word& offset, const Word& size) {
+__device__ __noinline__ void finish(Context& ctx, u32 status, const Word& offset, const Word& size) {
     u32 length, start;
     if (!memory_size_operand(ctx, size, length) || !memory_range(ctx, offset, length, start)) return;
     ctx.output_offset = start;
@@ -539,7 +541,7 @@ __device__ Word address_of(Word value) {
     return value;
 }
 
-__device__ const Account* find_account(const Context& ctx, const Word& address) {
+__device__ __noinline__ const Account* find_account(const Context& ctx, const Word& address) {
     const Account* accounts = (const Account*)(ctx.world + 1);
     u32 count = ctx.world->account_count.limb[0];
     u32 low = 0;
@@ -552,7 +554,7 @@ __device__ const Account* find_account(const Context& ctx, const Word& address) 
     return low < count && is_equal(accounts[low].address, address) ? &accounts[low] : nullptr;
 }
 
-__device__ Word base_storage(const Context& ctx, const Word& address, const Word& slot) {
+__device__ __noinline__ Word base_storage(const Context& ctx, const Word& address, const Word& slot) {
     const StorageEntry* storage =
         (const StorageEntry*)((const Account*)(ctx.world + 1) + ctx.world->account_count.limb[0]);
     u32 count = ctx.world->storage_count.limb[0];
@@ -570,7 +572,7 @@ __device__ Word base_storage(const Context& ctx, const Word& address, const Word
     return found ? storage[low].value : word_zero();
 }
 
-__device__ int find_overlay(const Context& ctx, const Word& slot) {
+__device__ __noinline__ int find_overlay(const Context& ctx, const Word& slot) {
     const Case& state = *ctx.state;
     for (u32 index = 0; index < state.overlay_count; ++index) {
         if (is_equal(state.overlay[index].address, ctx.address) && is_equal(state.overlay[index].slot, slot)) return index;
@@ -578,13 +580,13 @@ __device__ int find_overlay(const Context& ctx, const Word& slot) {
     return -1;
 }
 
-__device__ void evm_sload(Context& ctx, Word slot, Word& result) {
+__device__ __noinline__ void evm_sload(Context& ctx, Word slot, Word& result) {
     int index = find_overlay(ctx, slot);
     result = index >= 0 ? ctx.state->overlay[index].value : base_storage(ctx, ctx.address, slot);
 }
 
 // A new entry needs no journal entry: a rollback drops the entries above its checkpoint.
-__device__ void evm_sstore(Context& ctx, Word slot, Word value) {
+__device__ __noinline__ void evm_sstore(Context& ctx, Word slot, Word value) {
     if (ctx.is_static) {
         halt(ctx, STATUS_INVALID);
         return;
@@ -609,7 +611,7 @@ __device__ void evm_sstore(Context& ctx, Word slot, Word value) {
     state.overlay[index].value = value;
 }
 
-__device__ void rollback(Case& state, u32 overlay_count, u32 journal_count) {
+__device__ __noinline__ void rollback(Case& state, u32 overlay_count, u32 journal_count) {
     while (state.journal_count > journal_count) {
         const JournalEntry& entry = state.journal[--state.journal_count];
         if (entry.index < overlay_count) state.overlay[entry.index].value = entry.previous;
@@ -629,7 +631,7 @@ __device__ void evm_gaslimit(Context& ctx, Word& result) { result = ctx.world->g
 __device__ void evm_prevrandao(Context& ctx, Word& result) { result = ctx.world->prevrandao; }
 __device__ void evm_gasprice(Context& ctx, Word& result) { result = ctx.world->gas_price; }
 
-__device__ BalanceEntry* find_balance(const Context& ctx, const Word& address) {
+__device__ __noinline__ BalanceEntry* find_balance(const Context& ctx, const Word& address) {
     Case& state = *ctx.state;
     for (u32 index = 0; index < state.balance_count; ++index) {
         if (is_equal(state.balances[index].address, address)) return &state.balances[index];
@@ -637,7 +639,7 @@ __device__ BalanceEntry* find_balance(const Context& ctx, const Word& address) {
     return nullptr;
 }
 
-__device__ Word account_balance(const Context& ctx, const Word& address, const Account* account) {
+__device__ __noinline__ Word account_balance(const Context& ctx, const Word& address, const Account* account) {
     const BalanceEntry* dealt = find_balance(ctx, address);
     return dealt ? dealt->balance : account ? account->balance : word_zero();
 }
@@ -670,7 +672,7 @@ __device__ void evm_pop(Context& ctx, Word value) {}
 
 __device__ void evm_invalid(Context& ctx) { halt(ctx, STATUS_INVALID); }
 
-__device__ void emit_log(Context& ctx, const Word& offset, const Word& size) {
+__device__ __noinline__ void emit_log(Context& ctx, const Word& offset, const Word& size) {
     if (ctx.is_static) {
         halt(ctx, STATUS_INVALID);
         return;
@@ -687,7 +689,7 @@ __device__ void evm_log4(Context& ctx, Word offset, Word size, Word, Word, Word,
 
 __device__ void evm_returndatasize(Context& ctx, Word& result) { result = word_from_u32(ctx.returndata_size); }
 
-__device__ void evm_returndatacopy(Context& ctx, Word destination, Word offset, Word size) {
+__device__ __noinline__ void evm_returndatacopy(Context& ctx, Word destination, Word offset, Word size) {
     u32 length, start;
     if (!memory_size_operand(ctx, size, length)) return;
     if (!fits_u32(offset) || (u64)offset.limb[0] + length > ctx.returndata_size) {
@@ -708,7 +710,7 @@ __device__ Prank* find_prank(Case& state, u32 depth) {
 
 // Runs a supported cheatcode in the frame of the call to the cheatcode address. Forge reverts on
 // misuse with its own message, so misuse goes to CPU replay.
-__device__ void cheatcode(Context& ctx) {
+__device__ __noinline__ void cheatcode(Context& ctx) {
     const u32 ASSUME = 0x4c63e562, PRANK = 0xca669fa7, START_PRANK = 0x06447d56, STOP_PRANK = 0x90c5013b,
               DEAL = 0xc88a5e6d, WARP = 0xe5d6bf02;
     Word selector, first, second;
@@ -766,7 +768,7 @@ __device__ void cheatcode(Context& ctx) {
 // translated code.
 __device__ bool run_contract(Context& ctx);
 
-__device__ void message_call(Context& ctx, Word address, Word value, Word input_offset, Word input_size,
+__device__ __noinline__ void message_call(Context& ctx, Word address, Word value, Word input_offset, Word input_size,
                              Word output_offset, Word output_size, bool is_static, Word& result) {
     u32 input_length, input_start, output_length, output_start;
     if (!memory_size_operand(ctx, input_size, input_length) || !memory_range(ctx, input_offset, input_length, input_start) ||
