@@ -15,7 +15,7 @@ use foundry_config::Config;
 use foundry_evm::{
     backend::Backend,
     constants::{CALLER, CHEATCODE_ADDRESS, MAGIC_ASSUME},
-    executors::Executor,
+    executors::{Executor, RawCallResult},
     opts::EvmOpts,
     revm::database::AccountState,
 };
@@ -194,14 +194,19 @@ impl Project {
         Ok(Fixture { executor, address })
     }
 
+    /// Runs one call from the test sender on an isolated copy of the post-setup state.
+    pub fn call(&self, fixture: &Fixture, calldata: Bytes) -> Result<RawCallResult> {
+        let sender = self.runner.tcfg.sender;
+        Ok(fixture
+            .executor
+            .call_raw(sender, fixture.address, calldata, U256::ZERO)?)
+    }
+
     /// Runs one case on an isolated copy of the post-setup state. Mirrors
     /// `FuzzedExecutor::single_fuzz` in Foundry v1.5.1, which is private.
     pub fn replay(&self, fixture: &Fixture, calldata: Bytes) -> Result<Verdict> {
         let tcfg = &self.runner.tcfg;
-        let mut call =
-            fixture
-                .executor
-                .call_raw(tcfg.sender, fixture.address, calldata, U256::ZERO)?;
+        let mut call = self.call(fixture, calldata)?;
         if call.result.as_ref() == MAGIC_ASSUME {
             return Ok(Verdict::Reject);
         }

@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity 0.8.28;
+
+/// Returns opcode results directly, so the GPU output can be compared byte for byte with the EVM.
+contract OpcodesTest {
+    function testFuzz_Arithmetic(uint256 a, uint256 b, uint256 c) public pure {
+        assembly {
+            mstore(0x00, mul(a, b))
+            mstore(0x20, div(a, b))
+            mstore(0x40, mod(a, b))
+            mstore(0x60, sdiv(a, b))
+            mstore(0x80, smod(a, b))
+            mstore(0xa0, addmod(a, b, c))
+            mstore(0xc0, mulmod(a, b, c))
+            mstore(0xe0, exp(a, b))
+            return(0x00, 0x100)
+        }
+    }
+
+    function testFuzz_Bitwise(uint256 a, uint256 b, uint256 c) public pure {
+        assembly {
+            mstore(0x00, sar(a, b))
+            mstore(0x20, signextend(a, b))
+            mstore(0x40, byte(a, b))
+            mstore(0x60, shl(a, b))
+            mstore(0x80, shr(a, c))
+            mstore(0xa0, sub(a, b))
+            mstore(0xc0, add(add(slt(a, b), shl(1, sgt(a, c))), shl(2, lt(b, c))))
+            mstore(0xe0, xor(a, not(or(b, and(a, c)))))
+            return(0x00, 0x100)
+        }
+    }
+}

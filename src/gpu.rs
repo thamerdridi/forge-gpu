@@ -12,7 +12,7 @@ const ERROR_CAPACITY: usize = 16 * 1024;
 const OUTPUT_CAPACITY: usize = 256;
 /// Private EVM memory bound of each case. A case that needs more is replayed on the CPU.
 const MEMORY_CAPACITY: u32 = 1024;
-const STATUS_RETURN: u32 = 1;
+pub const STATUS_RETURN: u32 = 1;
 const STATUS_REVERT: u32 = 2;
 
 /// Matches `CaseResult` in runtime/evm.cuh.
@@ -25,9 +25,13 @@ pub struct CaseResult {
 }
 
 impl CaseResult {
+    pub fn output(&self) -> &[u8] {
+        &self.output[..self.output_size as usize]
+    }
+
     /// Returns `None` when the case must be replayed on the CPU.
     pub fn verdict(&self, decoder: &RevertDecoder) -> Option<Verdict> {
-        let output = &self.output[..self.output_size as usize];
+        let output = self.output();
         match self.status {
             STATUS_RETURN => Some(Verdict::Pass),
             STATUS_REVERT => {

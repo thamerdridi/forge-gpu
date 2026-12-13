@@ -14,35 +14,68 @@ use std::{
 const PRELUDE: &str = include_str!("../runtime/evm.cuh");
 const HALT_CHECK: &str = "if (ctx.halted) return;\n";
 
-/// Builtins without side effects. Each returns one word.
-const PURE_BUILTINS: &[&str] = &[
-    "add",
-    "sub",
-    "lt",
-    "gt",
-    "slt",
-    "sgt",
-    "eq",
-    "iszero",
-    "and",
-    "or",
-    "xor",
-    "not",
-    "shl",
-    "shr",
-    "memoryguard",
-];
+/// A Yul builtin with its argument and return counts. A context builtin reads or changes the
+/// case context and can halt the case. Every other builtin is pure and returns one word.
+struct Builtin {
+    name: &'static str,
+    arguments: usize,
+    returns: usize,
+    context: bool,
+}
 
-/// Builtins that read or change the case context. They can halt the case.
-const CONTEXT_BUILTINS: &[&str] = &[
-    "calldataload",
-    "calldatasize",
-    "callvalue",
-    "mload",
-    "mstore",
-    "return",
-    "revert",
-    "stop",
+const fn pure(name: &'static str, arguments: usize) -> Builtin {
+    Builtin {
+        name,
+        arguments,
+        returns: 1,
+        context: false,
+    }
+}
+
+const fn context(name: &'static str, arguments: usize, returns: usize) -> Builtin {
+    Builtin {
+        name,
+        arguments,
+        returns,
+        context: true,
+    }
+}
+
+const BUILTINS: &[Builtin] = &[
+    pure("add", 2),
+    pure("sub", 2),
+    pure("mul", 2),
+    pure("div", 2),
+    pure("sdiv", 2),
+    pure("mod", 2),
+    pure("smod", 2),
+    pure("addmod", 3),
+    pure("mulmod", 3),
+    pure("exp", 2),
+    pure("signextend", 2),
+    pure("lt", 2),
+    pure("gt", 2),
+    pure("slt", 2),
+    pure("sgt", 2),
+    pure("eq", 2),
+    pure("iszero", 1),
+    pure("and", 2),
+    pure("or", 2),
+    pure("xor", 2),
+    pure("not", 1),
+    pure("byte", 2),
+    pure("shl", 2),
+    pure("shr", 2),
+    pure("sar", 2),
+    pure("memoryguard", 1),
+    context("calldataload", 1, 1),
+    context("calldatasize", 0, 1),
+    context("callvalue", 0, 1),
+    context("mload", 1, 1),
+    context("mstore", 2, 0),
+    context("return", 2, 0),
+    context("revert", 2, 0),
+    context("stop", 0, 0),
 ];
 
 pub fn translate(deployed: &Object, selector: Selector) -> Result<String> {
@@ -269,19 +302,29 @@ impl<'a> Translator<'a> {
             values.push(self.expression(argument, out)?);
         }
         values.reverse();
-        if PURE_BUILTINS.contains(&name) {
-            writeln!(out, "{} = evm_{name}({});", outputs[0], values.join(", "))?;
-        } else if CONTEXT_BUILTINS.contains(&name) {
-            let arguments = std::iter::once("ctx".to_string())
-                .chain(values)
-                .chain(outputs.iter().cloned());
-            writeln!(
-                out,
-                "evm_{name}({});",
-                arguments.collect::<Vec<_>>().join(", ")
-            )?;
-            out.push_str(HALT_CHECK);
-        } else if self.functions.contains_key(name) {
+        if let Some(builtin) = BUILTINS.iter().find(|builtin| builtin.name == name) {
+            if values.len() != builtin.arguments || outputs.len() != builtin.returns {
+                bail!("invalid arity for Yul builtin {name}");
+            }
+            if builtin.context {
+                let arguments = std::iter::once("ctx".to_string())
+                    .chain(values)
+                    .chain(outputs.iter().cloned());
+                writeln!(
+                    out,
+                    "evm_{name}({});",
+                    arguments.collect::<Vec<_>>().join(", ")
+                )?;
+                out.push_str(HALT_CHECK);
+            } else {
+                writeln!(out, "{} = evm_{name}({});", outputs[0], values.join(", "))?;
+            }
+        } else if let Some(function) = self.functions.get(name) {
+            if values.len() != function.parameters.len()
+                || outputs.len() != function.return_variables.len()
+            {
+                bail!("invalid arity for Yul function {name}");
+            }
             if self.queued.insert(name) {
                 self.pending.push(name);
             }
@@ -363,8 +406,11 @@ fn function_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{gpu::Module, reference::Project};
-    use alloy_primitives::{Bytes, bytes};
+    use crate::{
+        gpu::{Module, STATUS_RETURN},
+        reference::Project,
+    };
+    use alloy_primitives::{Bytes, bytes, keccak256};
     use std::path::Path;
 
     #[tokio::test(flavor = "multi_thread")]
@@ -402,5 +448,56 @@ mod tests {
         let other = bytes!("40bcb0ea" "0000000000000000000000000000000000000000000000000000000000000001" "0000000000000000000000000000000000000000000000000000000000000002");
         let results = module.run(&[other]).unwrap();
         assert_eq!(results[0].verdict(&project.runner.revert_decoder), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn opcodes_match_the_evm() {
+        let project = Project::load(Path::new("fixtures/arithmetic"))
+            .await
+            .unwrap();
+        let deployed = project.deployed_yul("OpcodesTest").unwrap();
+        let fixture = project.setup("OpcodesTest").unwrap();
+        let values = [
+            U256::ZERO,
+            U256::from(1),
+            U256::from(2),
+            U256::from(30),
+            U256::from(31),
+            U256::from(32),
+            U256::from(255),
+            U256::from(256),
+            U256::from(1) << 128,
+            U256::MAX >> 1,
+            U256::from(1) << 255,
+            U256::MAX - U256::from(1),
+            U256::MAX,
+            U256::from_str("0xdeadbeef0123456789abcdef0fedcba98765432100112233445566778899aabb")
+                .unwrap(),
+        ];
+        for signature in [
+            "testFuzz_Arithmetic(uint256,uint256,uint256)",
+            "testFuzz_Bitwise(uint256,uint256,uint256)",
+        ] {
+            let selector = Selector::from_slice(&keccak256(signature)[..4]);
+            let module = Module::compile(&translate(&deployed, selector).unwrap()).unwrap();
+            let mut calldata = Vec::new();
+            for first in values {
+                for second in values {
+                    for third in values {
+                        let words = [first, second, third].map(|value| value.to_be_bytes::<32>());
+                        calldata.push(Bytes::from([selector.as_slice(), &words.concat()].concat()));
+                    }
+                }
+            }
+            let results = module.run(&calldata).unwrap();
+            for (case, result) in calldata.into_iter().zip(results) {
+                let expected = project.call(&fixture, case).unwrap();
+                assert!(!expected.reverted);
+                assert_eq!(
+                    (result.status, result.output()),
+                    (STATUS_RETURN, expected.result.as_ref())
+                );
+            }
+        }
     }
 }

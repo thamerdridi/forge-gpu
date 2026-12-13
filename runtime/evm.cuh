@@ -151,6 +151,131 @@ __device__ Word evm_shr(Word shift, Word value) {
     return result;
 }
 
+__device__ bool is_negative(const Word& value) { return value.limb[7] >> 31; }
+
+__device__ Word negate(const Word& value) { return evm_sub(word_zero(), value); }
+
+__device__ Word absolute(const Word& value) { return is_negative(value) ? negate(value) : value; }
+
+// Product of all limbs. The result has 16 limbs.
+__device__ void multiply_wide(const Word& left, const Word& right, u32* product) {
+    for (int index = 0; index < 16; ++index) product[index] = 0;
+    for (int left_index = 0; left_index < 8; ++left_index) {
+        u64 carry = 0;
+        for (int right_index = 0; right_index < 8; ++right_index) {
+            u64 sum = (u64)left.limb[left_index] * right.limb[right_index] + product[left_index + right_index] + carry;
+            product[left_index + right_index] = (u32)sum;
+            carry = sum >> 32;
+        }
+        product[left_index + 8] = (u32)carry;
+    }
+}
+
+// Bit-serial long division of a numerator with `limbs` limbs by a nonzero divisor. The quotient
+// keeps its low 256 bits, which is exact whenever the numerator has at most 8 limbs.
+__device__ void divide(const u32* numerator, int limbs, const Word& divisor, Word& quotient, Word& remainder) {
+    quotient = word_zero();
+    remainder = word_zero();
+    for (int bit = limbs * 32 - 1; bit >= 0; --bit) {
+        u32 overflow = remainder.limb[7] >> 31;
+        remainder = evm_shl(word_from_u32(1), remainder);
+        remainder.limb[0] |= (numerator[bit / 32] >> (bit % 32)) & 1;
+        if (overflow || !less_than(remainder, divisor)) {
+            remainder = evm_sub(remainder, divisor);
+            if (bit < 256) quotient.limb[bit / 32] |= 1u << (bit % 32);
+        }
+    }
+}
+
+__device__ Word evm_mul(Word left, Word right) {
+    u32 product[16];
+    multiply_wide(left, right, product);
+    Word result;
+    for (int index = 0; index < 8; ++index) result.limb[index] = product[index];
+    return result;
+}
+
+__device__ Word evm_div(Word left, Word right) {
+    Word quotient, remainder;
+    if (is_zero(right)) return word_zero();
+    divide(left.limb, 8, right, quotient, remainder);
+    return quotient;
+}
+
+__device__ Word evm_mod(Word left, Word right) {
+    Word quotient, remainder;
+    if (is_zero(right)) return word_zero();
+    divide(left.limb, 8, right, quotient, remainder);
+    return remainder;
+}
+
+__device__ Word evm_sdiv(Word left, Word right) {
+    if (is_zero(right)) return word_zero();
+    Word quotient = evm_div(absolute(left), absolute(right));
+    return is_negative(left) != is_negative(right) ? negate(quotient) : quotient;
+}
+
+__device__ Word evm_smod(Word left, Word right) {
+    if (is_zero(right)) return word_zero();
+    Word remainder = evm_mod(absolute(left), absolute(right));
+    return is_negative(left) ? negate(remainder) : remainder;
+}
+
+__device__ Word evm_addmod(Word left, Word right, Word modulus) {
+    if (is_zero(modulus)) return word_zero();
+    u32 sum[9];
+    u64 carry = 0;
+    for (int index = 0; index < 8; ++index) {
+        u64 value = (u64)left.limb[index] + right.limb[index] + carry;
+        sum[index] = (u32)value;
+        carry = value >> 32;
+    }
+    sum[8] = (u32)carry;
+    Word quotient, remainder;
+    divide(sum, 9, modulus, quotient, remainder);
+    return remainder;
+}
+
+__device__ Word evm_mulmod(Word left, Word right, Word modulus) {
+    if (is_zero(modulus)) return word_zero();
+    u32 product[16];
+    multiply_wide(left, right, product);
+    Word quotient, remainder;
+    divide(product, 16, modulus, quotient, remainder);
+    return remainder;
+}
+
+__device__ Word evm_exp(Word base, Word exponent) {
+    Word result = word_from_u32(1);
+    for (int bit = 255; bit >= 0; --bit) {
+        result = evm_mul(result, result);
+        if ((exponent.limb[bit / 32] >> (bit % 32)) & 1) result = evm_mul(result, base);
+    }
+    return result;
+}
+
+__device__ Word evm_sar(Word shift, Word value) {
+    bool negative = is_negative(value);
+    if (!fits_u32(shift) || shift.limb[0] >= 256) return negative ? evm_not(word_zero()) : word_zero();
+    Word result = evm_shr(shift, value);
+    if (negative) result = evm_or(result, evm_not(evm_shr(shift, evm_not(word_zero()))));
+    return result;
+}
+
+__device__ Word evm_signextend(Word size, Word value) {
+    if (!fits_u32(size) || size.limb[0] >= 31) return value;
+    u32 bit = size.limb[0] * 8 + 7;
+    Word mask = evm_sub(evm_shl(word_from_u32(bit + 1), word_from_u32(1)), word_from_u32(1));
+    bool negative = (value.limb[bit / 32] >> (bit % 32)) & 1;
+    return negative ? evm_or(value, evm_not(mask)) : evm_and(value, mask);
+}
+
+__device__ Word evm_byte(Word index, Word value) {
+    if (!fits_u32(index) || index.limb[0] >= 32) return word_zero();
+    u32 position = 31 - index.limb[0];
+    return word_from_u32((value.limb[position / 4] >> (8 * (position % 4))) & 0xff);
+}
+
 __device__ void halt(Context& ctx, u32 status) {
     ctx.halted = true;
     ctx.status = status;
