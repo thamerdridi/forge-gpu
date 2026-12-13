@@ -1,4 +1,5 @@
 mod gpu;
+mod inputs;
 mod reference;
 mod snapshot;
 mod translate;

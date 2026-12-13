@@ -12,6 +12,8 @@ foundry-common = { git = "https://github.com/foundry-rs/foundry", tag = "v1.5.1"
 foundry-config = { git = "https://github.com/foundry-rs/foundry", tag = "v1.5.1" }
 foundry-evm = { git = "https://github.com/foundry-rs/foundry", tag = "v1.5.1" }
 foundry-compilers = "0.19.6"
+alloy-dyn-abi = "1.4.1"
+alloy-json-abi = "1.4.1"
 alloy-primitives = "1.4.1"
 clap = { version = "4", features = ["derive"] }
 eyre = "0.6"
@@ -34,5 +36,3 @@ debug = false
 [build-dependencies]
 cc = "1.2.46"
 
-[dev-dependencies]
-alloy-dyn-abi = "1.4.1"
