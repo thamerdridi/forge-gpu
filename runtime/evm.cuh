@@ -23,6 +23,7 @@ enum Status : u32 {
 #define STORAGE_CAPACITY 32
 #define JOURNAL_CAPACITY 64
 #define RETURNDATA_CAPACITY 1024
+#define BALANCE_CAPACITY 8
 // Each nested frame takes about 3 KB of the device stack, see STACK_SIZE in runtime.cpp.
 #define MAXIMUM_DEPTH 4
 
@@ -70,6 +71,20 @@ struct JournalEntry {
     Word previous;
 };
 
+struct BalanceEntry {
+    Word address;
+    Word balance;
+};
+
+// A prank set by the frame at its depth. It applies to the calls of that frame.
+struct Prank {
+    bool active;
+    bool single_call;
+    bool used;
+    Word prank_caller;
+    Word new_caller;
+};
+
 // State shared by every call frame of one case.
 struct Case {
     // Writes of this case. An entry hides the base value of its key, also when it holds zero.
@@ -80,6 +95,11 @@ struct Case {
     u32 journal_count;
     // Output of the last nested call. Only the frame that made the call reads it.
     u8 returndata[RETURNDATA_CAPACITY];
+    // Cheatcode state. Like in Forge, a revert does not undo it.
+    BalanceEntry balances[BALANCE_CAPACITY];
+    u32 balance_count;
+    Word timestamp;
+    Prank pranks[MAXIMUM_DEPTH];
 };
 
 extern "C" __device__ u32 forge_gpu_case_size = sizeof(Case);
@@ -600,7 +620,7 @@ __device__ void rollback(Case& state, u32 overlay_count, u32 journal_count) {
 __device__ void evm_address(Context& ctx, Word& result) { result = ctx.address; }
 __device__ void evm_caller(Context& ctx, Word& result) { result = ctx.caller; }
 __device__ void evm_origin(Context& ctx, Word& result) { result = ctx.world->origin; }
-__device__ void evm_timestamp(Context& ctx, Word& result) { result = ctx.world->timestamp; }
+__device__ void evm_timestamp(Context& ctx, Word& result) { result = ctx.state->timestamp; }
 __device__ void evm_number(Context& ctx, Word& result) { result = ctx.world->number; }
 __device__ void evm_chainid(Context& ctx, Word& result) { result = ctx.world->chain_id; }
 __device__ void evm_basefee(Context& ctx, Word& result) { result = ctx.world->base_fee; }
@@ -609,9 +629,22 @@ __device__ void evm_gaslimit(Context& ctx, Word& result) { result = ctx.world->g
 __device__ void evm_prevrandao(Context& ctx, Word& result) { result = ctx.world->prevrandao; }
 __device__ void evm_gasprice(Context& ctx, Word& result) { result = ctx.world->gas_price; }
 
+__device__ BalanceEntry* find_balance(const Context& ctx, const Word& address) {
+    Case& state = *ctx.state;
+    for (u32 index = 0; index < state.balance_count; ++index) {
+        if (is_equal(state.balances[index].address, address)) return &state.balances[index];
+    }
+    return nullptr;
+}
+
+__device__ Word account_balance(const Context& ctx, const Word& address, const Account* account) {
+    const BalanceEntry* dealt = find_balance(ctx, address);
+    return dealt ? dealt->balance : account ? account->balance : word_zero();
+}
+
 __device__ void evm_balance(Context& ctx, Word address, Word& result) {
-    const Account* account = find_account(ctx, address_of(address));
-    result = account ? account->balance : word_zero();
+    address = address_of(address);
+    result = account_balance(ctx, address, find_account(ctx, address));
 }
 
 __device__ void evm_selfbalance(Context& ctx, Word& result) { evm_balance(ctx, ctx.address, result); }
@@ -622,10 +655,15 @@ __device__ void evm_extcodesize(Context& ctx, Word address, Word& result) {
 }
 
 // Zero for a missing or empty account (EIP-1052 with the EIP-161 definition of empty).
+// An account created by vm.deal has the hash of empty code.
 __device__ void evm_extcodehash(Context& ctx, Word address, Word& result) {
-    const Account* account = find_account(ctx, address_of(address));
-    bool empty = !account || (is_zero(account->balance) && is_zero(account->nonce) && is_zero(account->code_size));
-    result = empty ? word_zero() : account->code_hash;
+    address = address_of(address);
+    const Account* account = find_account(ctx, address);
+    bool empty = is_zero(account_balance(ctx, address, account)) &&
+                 (!account || (is_zero(account->nonce) && is_zero(account->code_size)));
+    const Word empty_code_hash =
+        word(0x5d85a470u, 0x7bfad804u, 0xca82273bu, 0xe500b653u, 0xdcc703c0u, 0x927e7db2u, 0x86f7233cu, 0xc5d24601u);
+    result = empty ? word_zero() : account ? account->code_hash : empty_code_hash;
 }
 
 __device__ void evm_pop(Context& ctx, Word value) {}
@@ -660,29 +698,68 @@ __device__ void evm_returndatacopy(Context& ctx, Word destination, Word offset, 
     for (u32 index = 0; index < length; ++index) ctx.memory[start + index] = ctx.state->returndata[offset.limb[0] + index];
 }
 
-// Only vm.assume(bool). A false condition reverts with MAGIC_ASSUME, which Forge reads as a
-// rejected case when the test lets it bubble up.
+// The deepest prank at or above the given depth, like `Cheatcodes::get_prank` in Forge.
+__device__ Prank* find_prank(Case& state, u32 depth) {
+    for (u32 index = depth + 1; index > 0; --index) {
+        if (state.pranks[index - 1].active) return &state.pranks[index - 1];
+    }
+    return nullptr;
+}
+
+// Runs a supported cheatcode in the frame of the call to the cheatcode address. Forge reverts on
+// misuse with its own message, so misuse goes to CPU replay.
 __device__ void cheatcode(Context& ctx) {
-    const u8 selector[4] = {0x4c, 0x63, 0xe5, 0x62};
-    bool known = ctx.calldata_size == 36;
-    for (int index = 0; known && index < 4; ++index) known = ctx.calldata[index] == selector[index];
-    Word condition;
-    evm_calldataload(ctx, word_from_u32(4), condition);
-    if (!known || less_than(word_from_u32(1), condition)) {
+    const u32 ASSUME = 0x4c63e562, PRANK = 0xca669fa7, START_PRANK = 0x06447d56, STOP_PRANK = 0x90c5013b,
+              DEAL = 0xc88a5e6d, WARP = 0xe5d6bf02;
+    Word selector, first, second;
+    evm_calldataload(ctx, word_zero(), selector);
+    evm_calldataload(ctx, word_from_u32(4), first);
+    evm_calldataload(ctx, word_from_u32(36), second);
+    u32 name = selector.limb[7];
+    u32 arguments = name == STOP_PRANK ? 0 : name == DEAL ? 2 : 1;
+    bool known = name == ASSUME || name == PRANK || name == START_PRANK || name == STOP_PRANK || name == DEAL || name == WARP;
+    bool address_argument = name == PRANK || name == START_PRANK || name == DEAL;
+    if (!known || ctx.calldata_size != 4 + 32 * arguments || (address_argument && !is_equal(address_of(first), first)) ||
+        (name == ASSUME && less_than(word_from_u32(1), first))) {
         evm_unsupported(ctx);
         return;
     }
-    if (!is_zero(condition)) {
-        halt(ctx, STATUS_RETURN);
+    Case& state = *ctx.state;
+    u32 depth = ctx.depth - 1;
+    if (name == ASSUME && is_zero(first)) {
+        const char magic[] = "FOUNDRY::ASSUME";
+        u32 start;
+        if (!memory_range(ctx, word_zero(), 15, start)) return;
+        for (u32 index = 0; index < 15; ++index) ctx.memory[index] = magic[index];
+        ctx.output_offset = 0;
+        ctx.output_size = 15;
+        halt(ctx, STATUS_REVERT);
         return;
     }
-    const char magic[] = "FOUNDRY::ASSUME";
-    u32 start;
-    if (!memory_range(ctx, word_zero(), 15, start)) return;
-    for (u32 index = 0; index < 15; ++index) ctx.memory[index] = magic[index];
-    ctx.output_offset = 0;
-    ctx.output_size = 15;
-    halt(ctx, STATUS_REVERT);
+    if (name == PRANK || name == START_PRANK) {
+        bool single_call = name == PRANK;
+        const Prank* current = find_prank(state, depth);
+        if (current && (!current->used || current->single_call != single_call)) {
+            evm_unsupported(ctx);
+            return;
+        }
+        state.pranks[depth] = {true, single_call, false, ctx.caller, first};
+    }
+    if (name == STOP_PRANK) state.pranks[depth].active = false;
+    if (name == WARP) state.timestamp = first;
+    if (name == DEAL) {
+        BalanceEntry* entry = find_balance(ctx, first);
+        if (!entry) {
+            if (state.balance_count == BALANCE_CAPACITY) {
+                halt(ctx, STATUS_OVERFLOW);
+                return;
+            }
+            entry = &state.balances[state.balance_count++];
+            entry->address = first;
+        }
+        entry->balance = second;
+    }
+    halt(ctx, STATUS_RETURN);
 }
 
 // Runs the translated code of the contract at ctx.address. Returns false for an address without
@@ -719,12 +796,21 @@ __device__ void message_call(Context& ctx, Word address, Word value, Word input_
     u32 overlay_count = state.overlay_count;
     u32 journal_count = state.journal_count;
     const Word cheatcode_address = word(0x5b1dd12du, 0x9d68f67fu, 0x626ff398u, 0xcfa91a80u, 0x7109709eu, 0, 0, 0);
+    const Word console_address = word(0x2e6c6f67u, 0x736f6c65u, 0x636f6eu, 0, 0, 0, 0, 0);
+    // Forge neither applies nor clears pranks on calls to the cheatcode and console addresses.
+    bool pranked = !is_equal(address, cheatcode_address) && !is_equal(address, console_address);
+    Prank& own = state.pranks[ctx.depth];
+    if (pranked && own.active && is_equal(ctx.address, own.prank_caller)) {
+        child.caller = own.new_caller;
+        own.used = true;
+    }
     if (is_equal(address, cheatcode_address)) {
         cheatcode(child);
     } else if (!run_contract(child)) {
         const Account* account = find_account(ctx, address);
         if (account && !is_zero(account->code_size)) evm_unsupported(child);
     }
+    if (pranked && own.active && own.single_call) own.active = false;
     if (child.status != STATUS_RETURN && child.status != STATUS_REVERT && child.status != STATUS_INVALID) {
         halt(ctx, child.status);
         return;
@@ -762,6 +848,9 @@ extern "C" __global__ void forge_gpu_kernel(const World* world, const u8* callda
     ctx.state = cases + index;
     ctx.state->overlay_count = 0;
     ctx.state->journal_count = 0;
+    ctx.state->balance_count = 0;
+    ctx.state->timestamp = world->timestamp;
+    for (u32 depth = 0; depth < MAXIMUM_DEPTH; ++depth) ctx.state->pranks[depth].active = false;
     ctx.address = world->address;
     ctx.caller = world->caller;
     ctx.calldata = calldata + (u64)index * calldata_stride;

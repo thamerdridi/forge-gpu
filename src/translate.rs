@@ -557,6 +557,7 @@ mod tests {
     };
     use alloy_dyn_abi::{DynSolValue, JsonAbiExt};
     use alloy_primitives::{Bytes, bytes, keccak256};
+    use foundry_evm::constants::CHEATCODE_ADDRESS;
     use std::path::Path;
 
     #[tokio::test(flavor = "multi_thread")]
@@ -824,6 +825,73 @@ mod tests {
         }
         let world = fixture.snapshot().world();
         for (function, calldata) in [(deposit, deposits), (try_deposit, try_deposits)] {
+            let source = translate(&contracts, fixture.address, function.selector()).unwrap();
+            let results = Module::compile(&source).unwrap().run(&world, &calldata).unwrap();
+            for (case, result) in calldata.into_iter().zip(results) {
+                let expected = project.call(&fixture, case.clone()).unwrap();
+                let status = if expected.reverted {
+                    STATUS_REVERT
+                } else {
+                    STATUS_RETURN
+                };
+                assert_eq!(
+                    (result.status, result.output()),
+                    (status, expected.result.as_ref())
+                );
+                assert_eq!(
+                    result.verdict(&project.runner.revert_decoder),
+                    Some(project.replay(&fixture, case).unwrap())
+                );
+            }
+        }
+    }
+
+    /// prank, startPrank and stopPrank by depth, a prank left unused at depth 1, and deal and warp
+    /// inside a call that reverts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cheatcodes_match_the_evm() {
+        let project = Project::load(Path::new("fixtures/arithmetic"))
+            .await
+            .unwrap();
+        let (_, contract) = project.test_contract("CheatsTest").unwrap();
+        let fixture = project.setup("CheatsTest").unwrap();
+        let contracts = project.contracts(&fixture).unwrap();
+        assert_eq!(contracts.len(), 3);
+        let probe = contracts
+            .iter()
+            .find(|contract| contract.address != fixture.address)
+            .unwrap()
+            .address;
+        let addresses = [
+            Address::ZERO,
+            Address::repeat_byte(0xbe),
+            fixture.address,
+            probe,
+            CHEATCODE_ADDRESS,
+        ];
+        let values = [U256::ZERO, U256::from(1), U256::MAX];
+        let prank = &contract.abi.function("testFuzz_Prank").unwrap()[0];
+        let scope = &contract.abi.function("testFuzz_Scope").unwrap()[0];
+        let mut pranks = Vec::new();
+        let mut scopes = Vec::new();
+        for who in addresses {
+            for mode in [0u64, 1, 2, 3, 4, 8].map(U256::from).into_iter().chain([U256::MAX]) {
+                let arguments = [DynSolValue::Address(who), DynSolValue::Uint(mode, 256)];
+                pranks.push(Bytes::from(prank.abi_encode_input(&arguments).unwrap()));
+            }
+            for balance in values {
+                for time in values {
+                    let arguments = [
+                        DynSolValue::Address(who),
+                        DynSolValue::Uint(balance, 256),
+                        DynSolValue::Uint(time, 256),
+                    ];
+                    scopes.push(Bytes::from(scope.abi_encode_input(&arguments).unwrap()));
+                }
+            }
+        }
+        let world = fixture.snapshot().world();
+        for (function, calldata) in [(prank, pranks), (scope, scopes)] {
             let source = translate(&contracts, fixture.address, function.selector()).unwrap();
             let results = Module::compile(&source).unwrap().run(&world, &calldata).unwrap();
             for (case, result) in calldata.into_iter().zip(results) {
