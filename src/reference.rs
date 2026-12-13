@@ -197,9 +197,9 @@ impl Project {
     /// Runs one call from the test sender on an isolated copy of the post-setup state.
     pub fn call(&self, fixture: &Fixture, calldata: Bytes) -> Result<RawCallResult> {
         let sender = self.runner.tcfg.sender;
-        Ok(fixture
+        fixture
             .executor
-            .call_raw(sender, fixture.address, calldata, U256::ZERO)?)
+            .call_raw(sender, fixture.address, calldata, U256::ZERO)
     }
 
     /// Runs one case on an isolated copy of the post-setup state. Mirrors
