@@ -91,6 +91,33 @@ These tests are skipped. Run them with `forge test`.
 - No shrinking. The tool reports every failing case, not one minimal case.
 - A GPU fault other than out of memory fails the run.
 
+## Benchmark
+
+RTX 3050 Ti Laptop (sm_86, 4 GiB), 12-thread CPU, Foundry v1.5.1. Warm caches for both tools. Same run count, passing tests only, fuzz seed 1.
+
+| Test | Runs | `forge test` | `forge-gpu` total | GPU time | Speedup |
+| --- | --- | --- | --- | --- | --- |
+| `testFuzz_Arithmetic` | 100k | 0.77 s | 0.62 s | 0.17 s | 1.2x |
+| `testFuzz_Loop` | 100k | 0.81 s | 0.59 s | 0.16 s | 1.4x |
+| `testFuzz_Memory` | 100k | 0.96 s | 0.56 s | 0.15 s | 1.7x |
+| `testFuzz_Prank` (3 contracts) | 100k | 2.24 s | 0.95 s | 0.10 s | 2.4x |
+| `testFuzz_TryDeposit` (3 contracts) | 100k | 2.49 s | 1.08 s | 0.15 s | 2.3x |
+| `testFuzz_Arithmetic` | 1M | 6.73 s | 2.18 s | 1.25 s | 3.1x |
+| `testFuzz_TryDeposit` (3 contracts) | 1M | 25.26 s | 2.43 s | 1.24 s | 10.4x |
+
+- Total time is wall-clock time of the full command. GPU time includes transfers to and from the device.
+- forge-gpu has a fixed cost of 0.4 to 0.9 s before the first case: project load, setup, solc Yul and module load.
+- Calls between contracts gain the most. Pure 256-bit arithmetic gains the least, because division, `mulmod` and `exp` are slow on the device.
+- The inputs differ between the tools. Forge also tracks gas and collects its input dictionary on each run.
+- Forge runs one fuzz test on one CPU core. A full `forge test` runs tests in parallel on all cores, so the gap is smaller for a full suite.
+
+To reproduce, in `fixtures/arithmetic`:
+
+```sh
+forge test --match-test '^testFuzz_TryDeposit\b' --fuzz-runs 1000000 --fuzz-seed 1
+forge-gpu test --match-test testFuzz_TryDeposit --runs 1000000 --seed 1
+```
+
 ## Tests
 
 ```sh
