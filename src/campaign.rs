@@ -17,6 +17,16 @@ use std::{
 };
 
 #[derive(serde::Serialize)]
+pub struct Settings {
+    /// Accepted cases to reach.
+    pub runs: u64,
+    /// Upper bound of cases in one launch. Free device memory can lower it.
+    pub batch: u64,
+    /// Replay every GPU case on the CPU.
+    pub validate: bool,
+}
+
+#[derive(serde::Serialize)]
 pub struct Failure {
     pub id: u64,
     pub calldata: Bytes,
@@ -31,8 +41,11 @@ pub struct Report {
     pub on_gpu: u64,
     /// Cases the GPU could not finish, replayed on the CPU.
     pub fallbacks: u64,
-    /// GPU verdicts that the CPU replay did not confirm.
+    /// GPU verdicts that the CPU replay did not confirm. After the first one, the campaign
+    /// stops using the GPU for this test.
     pub mismatches: Vec<u64>,
+    /// GPU verdicts confirmed by a CPU replay.
+    pub confirmed: u64,
     pub failures: Vec<Failure>,
     /// Set when the campaign stopped on the reject limit.
     pub rejected_too_many: Option<u32>,
@@ -89,9 +102,13 @@ pub fn run(
     contracts: &[Contract],
     function: &Function,
     generator: &Generator,
-    runs: u64,
-    batch: u64,
+    settings: &Settings,
 ) -> Result<Report> {
+    let Settings {
+        runs,
+        batch,
+        validate,
+    } = *settings;
     let mut report = Report::default();
     let started = Instant::now();
     let config = &project.runner.tcfg.config;
@@ -99,7 +116,7 @@ pub fn run(
     let module = translate(contracts, fixture.address, function.selector())
         .and_then(|source| Module::cached(&source, &cache));
     report.compile_time = started.elapsed();
-    let module = match module {
+    let mut module = match module {
         Ok((module, cache_hit)) => {
             report.cache_hit = cache_hit;
             Some(module)
@@ -136,21 +153,23 @@ pub fn run(
         let started = Instant::now();
         for (offset, (calldata, gpu)) in calldata.into_iter().zip(verdicts).enumerate() {
             let id = next_id + offset as u64;
-            // The GPU result is final for a pass or a reject. A failure is only a candidate.
+            // A GPU pass or reject is final unless validating. A failure is only a candidate.
             let verdict = match gpu {
-                Some(Verdict::Pass) | Some(Verdict::Reject) => {
+                Some(gpu) if report.mismatches.is_empty() => {
                     report.on_gpu += 1;
-                    gpu.unwrap()
-                }
-                Some(candidate) => {
-                    report.on_gpu += 1;
-                    let verdict = project.replay(fixture, calldata.clone())?;
-                    if verdict != candidate {
-                        report.mismatches.push(id);
+                    if validate || matches!(gpu, Verdict::Fail(_)) {
+                        let verdict = project.replay(fixture, calldata.clone())?;
+                        if verdict == gpu {
+                            report.confirmed += 1;
+                        } else {
+                            report.mismatches.push(id);
+                        }
+                        verdict
+                    } else {
+                        gpu
                     }
-                    verdict
                 }
-                None => {
+                _ => {
                     report.fallbacks += 1;
                     project.replay(fixture, calldata.clone())?
                 }
@@ -185,6 +204,9 @@ pub fn run(
         }
         report.replay_time += started.elapsed();
         next_id += count;
+        if !report.mismatches.is_empty() {
+            module = None;
+        }
     }
     Ok(report)
 }
@@ -206,9 +228,30 @@ mod tests {
         let contracts = project.contracts(&fixture).unwrap();
         let generator =
             Generator::new(function, U256::from(1), "test", dictionary(&fixture), 40).unwrap();
-        let small = run(&project, &fixture, &contracts, function, &generator, 300, 7).unwrap();
+        let small = run(
+            &project,
+            &fixture,
+            &contracts,
+            function,
+            &generator,
+            &Settings {
+                runs: 300,
+                batch: 7,
+                validate: false,
+            },
+        )
+        .unwrap();
         let large = run(
-            &project, &fixture, &contracts, function, &generator, 300, 65_536,
+            &project,
+            &fixture,
+            &contracts,
+            function,
+            &generator,
+            &Settings {
+                runs: 300,
+                batch: 65_536,
+                validate: false,
+            },
         )
         .unwrap();
         assert!(small.rejected > 0 && !small.failures.is_empty() && small.mismatches.is_empty());
@@ -216,5 +259,36 @@ mod tests {
             serde_json::to_value(&small).unwrap(),
             serde_json::to_value(&large).unwrap()
         );
+    }
+
+    /// Forge confirms every GPU verdict of a campaign with passes, rejects and failures across
+    /// three contracts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn validated_campaign_has_no_mismatch() {
+        let project = Project::load(Path::new("fixtures/arithmetic"))
+            .await
+            .unwrap();
+        let (_, contract) = project.test_contract("VaultTest").unwrap();
+        let function = &contract.abi.function("testFuzz_Deposit").unwrap()[0];
+        let fixture = project.setup("VaultTest").unwrap();
+        let contracts = project.contracts(&fixture).unwrap();
+        let generator =
+            Generator::new(function, U256::from(1), "test", dictionary(&fixture), 40).unwrap();
+        let report = run(
+            &project,
+            &fixture,
+            &contracts,
+            function,
+            &generator,
+            &Settings {
+                runs: 2_000,
+                batch: 65_536,
+                validate: true,
+            },
+        )
+        .unwrap();
+        assert!(report.rejected > 0 && !report.failures.is_empty());
+        assert!(report.mismatches.is_empty());
+        assert_eq!(report.confirmed, report.on_gpu);
     }
 }

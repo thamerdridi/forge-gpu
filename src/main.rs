@@ -39,6 +39,9 @@ enum Command {
         /// Write every report, with every failing case, to this JSON file.
         #[arg(long)]
         report: Option<PathBuf>,
+        /// Replay every GPU case on the CPU and count disagreements.
+        #[arg(long)]
+        validate: bool,
     },
     /// List fuzz tests with their selectors.
     List,
@@ -83,6 +86,7 @@ async fn main() -> eyre::Result<()> {
             runs,
             seed,
             report: report_path,
+            validate,
         } => {
             let config = &project.runner.tcfg.config;
             let runs = runs.unwrap_or(config.fuzz.runs as u64);
@@ -148,14 +152,24 @@ async fn main() -> eyre::Result<()> {
                         &contracts,
                         function,
                         &generator,
-                        runs,
-                        1 << 20,
+                        &campaign::Settings {
+                            runs,
+                            batch: 1 << 20,
+                            validate,
+                        },
                     )?;
                     let passed = report.failures.is_empty() && report.rejected_too_many.is_none();
-                    failed |= !passed;
+                    failed |= !passed || !report.mismatches.is_empty();
+                    let label = if !report.mismatches.is_empty() {
+                        "ERROR"
+                    } else if passed {
+                        "PASS"
+                    } else {
+                        "FAIL"
+                    };
                     println!(
                         "  [{}] {signature} runs {} rejects {} gpu {} fallbacks {} failures {} ({} {:.2?}, gpu {:.2?}, replay {:.2?})",
-                        if passed { "PASS" } else { "FAIL" },
+                        label,
                         report.accepted,
                         report.rejected,
                         report.on_gpu,
@@ -181,7 +195,7 @@ async fn main() -> eyre::Result<()> {
                     }
                     if !report.mismatches.is_empty() {
                         println!(
-                            "    gpu verdicts not confirmed by forge, case ids {:?}",
+                            "    gpu verdicts not confirmed by forge, gpu disabled for this test after case ids {:?}",
                             report.mismatches
                         );
                     }
