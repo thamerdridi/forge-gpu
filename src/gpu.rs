@@ -12,7 +12,7 @@ use std::{
     path::Path,
 };
 
-const SCHEMA_VERSION: u32 = 2;
+const SCHEMA_VERSION: u32 = 3;
 const ERROR_CAPACITY: usize = 16 * 1024;
 /// Matches `OUTPUT_CAPACITY` in runtime/evm.cuh.
 const OUTPUT_CAPACITY: usize = 256;
@@ -24,11 +24,15 @@ const MEMORY_RESERVE: u64 = 256 << 20;
 const OUT_OF_MEMORY: c_int = 2;
 pub const STATUS_RETURN: u32 = 1;
 pub const STATUS_REVERT: u32 = 2;
+/// Only in the status array of a compact batch: a top-level revert with MAGIC_ASSUME.
+const STATUS_REJECT: u32 = 6;
 
 /// Matches `CaseResult` in runtime/evm.cuh.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct CaseResult {
+    /// Index of the case in its batch.
+    pub id: u32,
     pub status: u32,
     pub output_size: u32,
     pub output: [u8; OUTPUT_CAPACITY],
@@ -44,6 +48,7 @@ impl CaseResult {
         let output = self.output();
         match self.status {
             STATUS_RETURN => Some(Verdict::Pass),
+            STATUS_REJECT => Some(Verdict::Reject),
             STATUS_REVERT if output == MAGIC_ASSUME => Some(Verdict::Reject),
             STATUS_REVERT => {
                 let reason = decoder.maybe_decode(output, Some(InstructionResult::Revert));
@@ -60,15 +65,18 @@ struct Batch {
     case_count: u32,
     calldata_stride: u32,
     memory_capacity: u32,
-    result_size: u32,
+    record_size: u32,
     world_size: u32,
+    record_all: u32,
     world: *const u8,
     calldata: *const u8,
     calldata_sizes: *const u32,
-    results: *mut CaseResult,
+    statuses: *mut u8,
+    records: *mut CaseResult,
+    record_count: *mut u32,
 }
 
-const _: () = assert!(size_of::<CaseResult>() == 264 && size_of::<Batch>() == 56);
+const _: () = assert!(size_of::<CaseResult>() == 268 && size_of::<Batch>() == 80);
 
 #[repr(C)]
 struct RawModule {
@@ -240,43 +248,73 @@ impl Module {
         Ok(((free as u64).saturating_sub(MEMORY_RESERVE) / per_case).max(1))
     }
 
-    /// Runs one case per calldata. Every case starts from `world`, see `Snapshot::world`. When
+    /// Runs one case per calldata and returns one result per case, in calldata order. Every case
+    /// starts from `world`, see `Snapshot::world`. Without `record_all`, the device copies back
+    /// only a status for a pass or a reject, and the result of such a case has no output. When
     /// the device cannot allocate the batch, runs the same cases again in two halves.
-    pub fn run(&self, world: &[u8], calldata: &[Bytes]) -> Result<Vec<CaseResult>> {
+    pub fn run(
+        &self,
+        world: &[u8],
+        calldata: &[Bytes],
+        record_all: bool,
+    ) -> Result<Vec<CaseResult>> {
         let stride = calldata.iter().map(|case| case.len()).max().unwrap_or(0);
         let mut packed = vec![0; stride * calldata.len()];
         for (index, case) in calldata.iter().enumerate() {
             packed[index * stride..][..case.len()].copy_from_slice(case);
         }
         let sizes: Vec<u32> = calldata.iter().map(|case| case.len() as u32).collect();
-        let empty = CaseResult {
-            status: 0,
-            output_size: 0,
-            output: [0; OUTPUT_CAPACITY],
-        };
-        let mut results = vec![empty; calldata.len()];
+        let mut statuses = vec![0u8; calldata.len()];
+        let mut records: Vec<CaseResult> = Vec::with_capacity(calldata.len());
+        let mut record_count = 0u32;
         let batch = Batch {
             schema_version: SCHEMA_VERSION,
             case_count: calldata.len().try_into()?,
             calldata_stride: stride.try_into()?,
             memory_capacity: MEMORY_CAPACITY,
-            result_size: size_of::<CaseResult>() as u32,
+            record_size: size_of::<CaseResult>() as u32,
             world_size: world.len().try_into()?,
+            record_all: record_all.into(),
             world: world.as_ptr(),
             calldata: packed.as_ptr(),
             calldata_sizes: sizes.as_ptr(),
-            results: results.as_mut_ptr(),
+            statuses: statuses.as_mut_ptr(),
+            records: records.as_mut_ptr(),
+            record_count: &mut record_count,
         };
         let mut error = vec![0 as c_char; ERROR_CAPACITY];
         let status =
             unsafe { forge_gpu_module_launch(self.0, &batch, error.as_mut_ptr(), error.len()) };
         if status == OUT_OF_MEMORY && calldata.len() > 1 {
             let (first, second) = calldata.split_at(calldata.len() / 2);
-            let mut results = self.run(world, first)?;
-            results.extend(self.run(world, second)?);
+            let mut results = self.run(world, first, record_all)?;
+            let offset = first.len() as u32;
+            results.extend(
+                self.run(world, second, record_all)?
+                    .into_iter()
+                    .map(|result| CaseResult {
+                        id: result.id + offset,
+                        ..result
+                    }),
+            );
             return Ok(results);
         }
         check(status, &error)?;
+        // The runtime wrote record_count records, each a plain CaseResult.
+        unsafe { records.set_len(record_count as usize) };
+        let mut results: Vec<CaseResult> = statuses
+            .iter()
+            .enumerate()
+            .map(|(index, status)| CaseResult {
+                id: index as u32,
+                status: *status as u32,
+                output_size: 0,
+                output: [0; OUTPUT_CAPACITY],
+            })
+            .collect();
+        for record in records {
+            results[record.id as usize] = record;
+        }
         Ok(results)
     }
 }
@@ -331,7 +369,7 @@ mod tests {
             .map(|index| Bytes::from(vec![(index % 33) as u8]))
             .collect();
         let world = vec![0u8; 13 * 32];
-        let results = module.run(&world, &calldata).unwrap();
+        let results = module.run(&world, &calldata, true).unwrap();
         assert_eq!(results.len(), calldata.len());
         for (index, result) in results.iter().enumerate() {
             assert_eq!(

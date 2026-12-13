@@ -593,7 +593,9 @@ mod tests {
             // Shorter than a selector.
             bytes!("6b60a8"),
         ];
-        let results = module.run(&fixture.snapshot().world(), &calldata).unwrap();
+        let results = module
+            .run(&fixture.snapshot().world(), &calldata, true)
+            .unwrap();
         for (case, result) in calldata.into_iter().zip(results) {
             let expected = project.replay(&fixture, case).unwrap();
             assert_eq!(
@@ -610,7 +612,9 @@ mod tests {
             bytes!("40bcb0ea" "0000000000000000000000000000000000000000000000000000000000000001" "0000000000000000000000000000000000000000000000000000000000000002"),
             bytes!("40bcb0ea" "00000000000000000000000000000000ffffffffffffffffffffffffffffffff" "0000000000000000000000000000000000000000000000000000000000000001"),
         ];
-        let results = module.run(&fixture.snapshot().world(), &calldata).unwrap();
+        let results = module
+            .run(&fixture.snapshot().world(), &calldata, true)
+            .unwrap();
         for (case, result) in calldata.into_iter().zip(results) {
             let expected = project.replay(&fixture, case).unwrap();
             assert_eq!(
@@ -620,7 +624,9 @@ mod tests {
         }
         // Any other selector goes to CPU replay.
         let other = bytes!("6b60a858" "0000000000000000000000000000000000000000000000000000000000000001" "0000000000000000000000000000000000000000000000000000000000000002");
-        let results = module.run(&fixture.snapshot().world(), &[other]).unwrap();
+        let results = module
+            .run(&fixture.snapshot().world(), &[other], true)
+            .unwrap();
         assert_eq!(results[0].verdict(&project.runner.revert_decoder), None);
     }
 
@@ -666,7 +672,9 @@ mod tests {
                     }
                 }
             }
-            let results = module.run(&fixture.snapshot().world(), &calldata).unwrap();
+            let results = module
+                .run(&fixture.snapshot().world(), &calldata, true)
+                .unwrap();
             for (case, result) in calldata.into_iter().zip(results) {
                 let expected = project.call(&fixture, case).unwrap();
                 assert!(!expected.reverted);
@@ -719,7 +727,9 @@ mod tests {
                 calldata.push(Bytes::from(valid));
             }
         }
-        let results = module.run(&fixture.snapshot().world(), &calldata).unwrap();
+        let results = module
+            .run(&fixture.snapshot().world(), &calldata, true)
+            .unwrap();
         let mut on_gpu = 0;
         for (case, result) in calldata.iter().zip(results) {
             if result.status != STATUS_RETURN && result.status != STATUS_REVERT {
@@ -779,7 +789,9 @@ mod tests {
                 }
             }
         }
-        let results = module.run(&fixture.snapshot().world(), &calldata).unwrap();
+        let results = module
+            .run(&fixture.snapshot().world(), &calldata, true)
+            .unwrap();
         let mut on_gpu = 0;
         for (case, result) in calldata.iter().zip(results) {
             if result.status != STATUS_RETURN && result.status != STATUS_REVERT {
@@ -841,11 +853,12 @@ mod tests {
         let world = fixture.snapshot().world();
         for (function, calldata) in [(deposit, deposits), (try_deposit, try_deposits)] {
             let source = translate(&contracts, fixture.address, function.selector()).unwrap();
-            let results = Module::compile(&source)
-                .unwrap()
-                .run(&world, &calldata)
-                .unwrap();
-            for (case, result) in calldata.into_iter().zip(results) {
+            let module = Module::compile(&source).unwrap();
+            let results = module.run(&world, &calldata, true).unwrap();
+            let compact = module.run(&world, &calldata, false).unwrap();
+            for ((case, result), compact) in calldata.into_iter().zip(results).zip(compact) {
+                let decoder = &project.runner.revert_decoder;
+                assert_eq!(compact.verdict(decoder), result.verdict(decoder));
                 let expected = project.call(&fixture, case.clone()).unwrap();
                 let status = if expected.reverted {
                     STATUS_REVERT
@@ -915,11 +928,12 @@ mod tests {
         let world = fixture.snapshot().world();
         for (function, calldata) in [(prank, pranks), (scope, scopes)] {
             let source = translate(&contracts, fixture.address, function.selector()).unwrap();
-            let results = Module::compile(&source)
-                .unwrap()
-                .run(&world, &calldata)
-                .unwrap();
-            for (case, result) in calldata.into_iter().zip(results) {
+            let module = Module::compile(&source).unwrap();
+            let results = module.run(&world, &calldata, true).unwrap();
+            let compact = module.run(&world, &calldata, false).unwrap();
+            for ((case, result), compact) in calldata.into_iter().zip(results).zip(compact) {
+                let decoder = &project.runner.revert_decoder;
+                assert_eq!(compact.verdict(decoder), result.verdict(decoder));
                 let expected = project.call(&fixture, case.clone()).unwrap();
                 let status = if expected.reverted {
                     STATUS_REVERT

@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define FORGE_GPU_SCHEMA_VERSION 2
+#define FORGE_GPU_SCHEMA_VERSION 3
 #define FORGE_GPU_OK 0
 #define FORGE_GPU_ERROR 1
 // A device allocation failed. Nothing ran, so the same cases can run again in smaller batches.
@@ -16,22 +16,28 @@ extern "C" {
 
 typedef struct ForgeGpuModule ForgeGpuModule;
 
-// One batch of cases. Rust keeps every buffer alive until the launch returns.
+// One batch of cases. Rust keeps every buffer alive until the launch returns. The launch writes
+// one status byte per case into statuses, and up to case_count records into records, in any
+// order. A record starts with the case index in the batch.
 typedef struct ForgeGpuBatch {
     uint32_t schema_version;
     uint32_t case_count;
     uint32_t calldata_stride;
     uint32_t memory_capacity;
-    uint32_t result_size;
+    uint32_t record_size;
     uint32_t world_size;
+    // Nonzero to write a record for every case, also for passes and rejects.
+    uint32_t record_all;
     const uint8_t* world;
     const uint8_t* calldata;
     const uint32_t* calldata_sizes;
-    uint8_t* results;
+    uint8_t* statuses;
+    uint8_t* records;
+    uint32_t* record_count;
 } ForgeGpuBatch;
 
 #ifdef __cplusplus
-static_assert(sizeof(ForgeGpuBatch) == 56);
+static_assert(sizeof(ForgeGpuBatch) == 80);
 #endif
 
 // Writes the compilation target, for example "sm_86 nvrtc-12.0 --std=c++17". A cubin built for one

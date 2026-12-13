@@ -174,7 +174,10 @@ extern "C" int forge_gpu_module_launch(ForgeGpuModule* module, const ForgeGpuBat
         DeviceBuffer calldata_sizes(count * sizeof(uint32_t));
         DeviceBuffer cases(count * module->case_size);
         DeviceBuffer memory(count * batch->memory_capacity);
-        DeviceBuffer results(count * batch->result_size);
+        DeviceBuffer statuses(count);
+        DeviceBuffer records(count * batch->record_size);
+        DeviceBuffer record_count(sizeof(uint32_t));
+        CHECK(cuMemsetD32(record_count.pointer, 0, 1));
         if (batch->calldata_stride != 0) {
             CHECK(cuMemcpyHtoD(calldata.pointer, batch->calldata, count * batch->calldata_stride));
         }
@@ -187,11 +190,15 @@ extern "C" int forge_gpu_module_launch(ForgeGpuModule* module, const ForgeGpuBat
         uint32_t calldata_stride = batch->calldata_stride;
         uint32_t case_count = batch->case_count;
         uint32_t memory_capacity = batch->memory_capacity;
-        void* arguments[] = {&world.pointer,  &calldata.pointer, &calldata_stride, &calldata_sizes.pointer, &case_count,
-                             &cases.pointer,  &memory.pointer,   &memory_capacity, &results.pointer};
+        uint32_t record_all = batch->record_all;
+        void* arguments[] = {&world.pointer,   &calldata.pointer, &calldata_stride,      &calldata_sizes.pointer,
+                             &case_count,      &cases.pointer,    &memory.pointer,       &memory_capacity,
+                             &statuses.pointer, &records.pointer, &record_count.pointer, &record_all};
         CHECK(cuLaunchKernel(module->kernel, grid, 1, 1, block, 1, 1, 0, nullptr, arguments, nullptr));
         CHECK(cuCtxSynchronize());
-        CHECK(cuMemcpyDtoH(batch->results, results.pointer, count * batch->result_size));
+        CHECK(cuMemcpyDtoH(batch->record_count, record_count.pointer, sizeof(uint32_t)));
+        CHECK(cuMemcpyDtoH(batch->statuses, statuses.pointer, count));
+        CHECK(cuMemcpyDtoH(batch->records, records.pointer, size_t(*batch->record_count) * batch->record_size));
         return FORGE_GPU_OK;
     } catch (const OutOfMemory& exception) {
         fail(exception, error, error_capacity);

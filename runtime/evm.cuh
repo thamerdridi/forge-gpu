@@ -19,6 +19,8 @@ enum Status : u32 {
     // An exceptional halt. It fails a nested call with empty output. At the top level Forge
     // reports the reason, so the case is replayed on the CPU.
     STATUS_INVALID = 5,
+    // A top-level revert with MAGIC_ASSUME. Only the per-case status array uses it.
+    STATUS_REJECT = 6,
 };
 
 #define OUTPUT_CAPACITY 256
@@ -30,11 +32,12 @@ enum Status : u32 {
 #define MAXIMUM_DEPTH 4
 
 struct CaseResult {
+    u32 id;
     u32 status;
     u32 output_size;
     u8 output[OUTPUT_CAPACITY];
 };
-static_assert(sizeof(CaseResult) == 264);
+static_assert(sizeof(CaseResult) == 268);
 
 struct Account {
     Word address;
@@ -841,8 +844,11 @@ __device__ void evm_staticcall(Context& ctx, Word address, Word input_offset, Wo
 
 __device__ void forge_gpu_test(Context& ctx);
 
+// Writes one status per case. Writes a record only for a case that neither passed nor was rejected,
+// or for every case when record_all is set. Records are in completion order.
 extern "C" __global__ void forge_gpu_kernel(const World* world, const u8* calldata, u32 calldata_stride, const u32* calldata_sizes,
-                                            u32 case_count, Case* cases, u8* memory, u32 memory_capacity, CaseResult* results) {
+                                            u32 case_count, Case* cases, u8* memory, u32 memory_capacity, u8* statuses,
+                                            CaseResult* records, u32* record_count, u32 record_all) {
     u32 index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= case_count) return;
     Context ctx = {};
@@ -861,11 +867,17 @@ extern "C" __global__ void forge_gpu_kernel(const World* world, const u8* callda
     ctx.memory_capacity = memory_capacity;
     ctx.status = STATUS_RETURN;
     forge_gpu_test(ctx);
-    CaseResult& result = results[index];
     if (ctx.output_size > OUTPUT_CAPACITY) ctx.status = STATUS_OVERFLOW;
-    result.status = ctx.status;
-    result.output_size = ctx.status == STATUS_OVERFLOW ? 0 : ctx.output_size;
-    for (u32 offset = 0; offset < result.output_size; ++offset) {
-        result.output[offset] = ctx.memory[ctx.output_offset + offset];
-    }
+    u32 output_size = ctx.status == STATUS_OVERFLOW ? 0 : ctx.output_size;
+    const u8* output = ctx.memory + ctx.output_offset;
+    const char magic[] = "FOUNDRY::ASSUME";
+    bool rejected = ctx.status == STATUS_REVERT && output_size == 15;
+    for (u32 offset = 0; rejected && offset < 15; ++offset) rejected = output[offset] == (u8)magic[offset];
+    statuses[index] = rejected ? STATUS_REJECT : ctx.status;
+    if (!record_all && (ctx.status == STATUS_RETURN || rejected)) return;
+    CaseResult& record = records[atomicAdd(record_count, 1u)];
+    record.id = index;
+    record.status = ctx.status;
+    record.output_size = output_size;
+    for (u32 offset = 0; offset < output_size; ++offset) record.output[offset] = output[offset];
 }

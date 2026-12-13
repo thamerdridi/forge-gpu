@@ -253,7 +253,7 @@ async fn main() -> eyre::Result<()> {
                 fixture.address,
                 selector,
             )?)?;
-            let results = module.run(&fixture.snapshot().world(), &calldata)?;
+            let results = module.run(&fixture.snapshot().world(), &calldata, true)?;
             for (case, result) in calldata.into_iter().zip(results) {
                 let gpu = result.verdict(&project.runner.revert_decoder);
                 let forge = project.replay(&fixture, case.clone())?;

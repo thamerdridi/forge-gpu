@@ -126,7 +126,7 @@ pub fn run(
         let started = Instant::now();
         let verdicts: Vec<Option<Verdict>> = match &module {
             Some(module) => module
-                .run(&world, &calldata)?
+                .run(&world, &calldata, false)?
                 .iter()
                 .map(|result| result.verdict(decoder))
                 .collect(),
