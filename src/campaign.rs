@@ -271,10 +271,13 @@ mod tests {
         )
         .unwrap();
         assert!(small.rejected > 0 && !small.failures.is_empty() && small.mismatches.is_empty());
-        assert_eq!(
+        let (mut small, mut large) = (
             serde_json::to_value(&small).unwrap(),
-            serde_json::to_value(&large).unwrap()
+            serde_json::to_value(&large).unwrap(),
         );
+        small["batch"].take();
+        large["batch"].take();
+        assert_eq!(small, large);
     }
 
     /// Forge confirms every GPU verdict of a campaign with passes, rejects and failures across
