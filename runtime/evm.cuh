@@ -24,6 +24,7 @@ struct CaseResult {
     u32 output_size;
     u8 output[OUTPUT_CAPACITY];
 };
+static_assert(sizeof(CaseResult) == 264);
 
 struct Account {
     Word address;
@@ -327,14 +328,13 @@ __device__ void evm_unsupported(Context& ctx) { halt(ctx, STATUS_UNSUPPORTED); }
 __device__ bool memory_range(Context& ctx, const Word& offset, u32 size, u32& start) {
     start = 0;
     if (size == 0) return true;
-    u64 end = (u64)offset.limb[0] + size;
-    if (!fits_u32(offset) || end > ctx.memory_capacity) {
+    u64 rounded = ((u64)offset.limb[0] + size + 31) / 32 * 32;
+    if (!fits_u32(offset) || rounded > ctx.memory_capacity) {
         halt(ctx, STATUS_OVERFLOW);
         return false;
     }
-    u32 rounded = (u32)((end + 31) / 32 * 32);
     for (u32 index = ctx.memory_size; index < rounded; ++index) ctx.memory[index] = 0;
-    if (rounded > ctx.memory_size) ctx.memory_size = rounded;
+    if (rounded > ctx.memory_size) ctx.memory_size = (u32)rounded;
     start = offset.limb[0];
     return true;
 }

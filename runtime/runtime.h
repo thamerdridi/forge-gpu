@@ -28,6 +28,10 @@ typedef struct ForgeGpuBatch {
     uint8_t* results;
 } ForgeGpuBatch;
 
+#ifdef __cplusplus
+static_assert(sizeof(ForgeGpuBatch) == 56);
+#endif
+
 int forge_gpu_module_create(const char* source, ForgeGpuModule** module, char* error, size_t error_capacity);
 int forge_gpu_module_launch(ForgeGpuModule* module, const ForgeGpuBatch* batch, char* error, size_t error_capacity);
 void forge_gpu_module_destroy(ForgeGpuModule* module);

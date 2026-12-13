@@ -57,6 +57,8 @@ struct Batch {
     results: *mut CaseResult,
 }
 
+const _: () = assert!(size_of::<CaseResult>() == 264 && size_of::<Batch>() == 56);
+
 #[repr(C)]
 struct RawModule {
     _private: [u8; 0],
