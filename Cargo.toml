@@ -1,0 +1,30 @@
+[package]
+name = "forge-gpu"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+forge = { git = "https://github.com/foundry-rs/foundry", tag = "v1.5.1" }
+foundry-common = { git = "https://github.com/foundry-rs/foundry", tag = "v1.5.1" }
+foundry-config = { git = "https://github.com/foundry-rs/foundry", tag = "v1.5.1" }
+foundry-evm = { git = "https://github.com/foundry-rs/foundry", tag = "v1.5.1" }
+foundry-compilers = "0.19.6"
+alloy-primitives = "1.4.1"
+clap = { version = "4", features = ["derive"] }
+eyre = "0.6"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+# Foundry v1.5.1 patches these crates in its own workspace. Patches do not propagate to dependents.
+[patch.crates-io]
+revm = { git = "https://github.com/bluealloy/revm.git", rev = "7e59936" }
+op-revm = { git = "https://github.com/bluealloy/revm.git", rev = "7e59936" }
+solar = { package = "solar-compiler", git = "https://github.com/paradigmxyz/solar.git", rev = "1f28069" }
+solar-interface = { package = "solar-interface", git = "https://github.com/paradigmxyz/solar.git", rev = "1f28069" }
+solar-ast = { package = "solar-ast", git = "https://github.com/paradigmxyz/solar.git", rev = "1f28069" }
+solar-sema = { package = "solar-sema", git = "https://github.com/paradigmxyz/solar.git", rev = "1f28069" }
+
+[profile.dev.package."*"]
+debug = false
