@@ -1,0 +1,112 @@
+# forge-gpu
+
+Runs Foundry fuzz tests on an NVIDIA GPU. Each CUDA thread runs one fuzz case. Forge replays every failure and every case the GPU cannot finish, so each reported verdict is a Forge verdict.
+
+The design is in [Forge-GPU-V1.pdf](Forge-GPU-V1.pdf).
+
+## How it works
+
+1. Forge compiles the project and runs `setUp`. The post-setup state is the start state of every case.
+2. solc gives the optimized Yul of each contract in that state. The tool translates the test and the contracts it calls into CUDA C++.
+3. NVRTC compiles the source. The cubin is cached on disk.
+4. The CPU generates calldata from Philox4x32-10, keyed by seed, test and case ID. The GPU runs the cases in batches sized from free device memory.
+5. A pass or a reject on the GPU is final. Forge replays each GPU failure to confirm it. Forge also runs each case that the GPU cannot finish.
+
+## Requirements
+
+- An NVIDIA GPU and a CUDA toolkit with NVRTC. Tested with CUDA 12.0 and driver 13.0 on sm_86.
+- Rust 1.91 (pinned in `rust-toolchain.toml`).
+- A Foundry project with `via_ir = true`. The tool pins Foundry v1.5.1.
+
+## Build
+
+```sh
+cargo build --release
+```
+
+`build.rs` compiles `runtime/runtime.cpp` and links `libcuda` and `libnvrtc`.
+
+## Usage
+
+```sh
+# Run fuzz campaigns and report every failing case. Exit code 1 if a test fails.
+forge-gpu --root <project> test [--match-contract <text>] [--match-test <text>] [--runs <n>] [--seed <n>] [--report <file.json>]
+
+# List fuzz tests with their selectors.
+forge-gpu --root <project> list
+
+# Run one calldata through Forge on the post-setup state.
+forge-gpu --root <project> replay --contract <name> --calldata <hex>
+
+# Print the generated CUDA source of one test.
+forge-gpu --root <project> translate --contract <name> --selector <hex>
+
+# Run calldata on the GPU and on Forge, and print both verdicts.
+forge-gpu --root <project> compare --contract <name> --selector <hex> --calldata <hex>...
+
+# Print the fingerprint of the post-setup state.
+forge-gpu --root <project> snapshot --contract <name>
+```
+
+`--runs` and `--seed` default to `[fuzz] runs` and `seed` in `foundry.toml`. Without a seed, the tool uses the clock and prints the seed. The reject limit is `max_test_rejects`.
+
+Example output:
+
+```
+test/Vault.t.sol:VaultTest
+  [FAIL] testFuzz_Deposit(uint256,address) runs 256 rejects 547 gpu 803 fallbacks 0 failures 6 (cached 107ms, gpu 12ms, replay 361µs)
+    case 24 unlucky amount; args=[702, 0x0000000000000000000000000000000040c10F19] calldata=0x75b0ab8e...
+```
+
+- `gpu`: cases with a GPU verdict.
+- `fallbacks`: cases that Forge ran because the GPU could not finish them.
+- A GPU verdict that Forge does not confirm is printed as a mismatch.
+
+## Supported
+
+| Area | Support |
+| --- | --- |
+| Fuzz parameters | `uintN`, `intN`, `address`, `bool`, `bytesN` |
+| EVM | Arithmetic, bitwise, memory, Keccak, calldata, storage, environment, logs, returndata |
+| Calls | `call` and `staticcall` with zero value between contracts deployed in `setUp`, rollback on revert, `try`/`catch` |
+| Cheatcodes | `assume`, `prank(address)`, `startPrank(address)`, `stopPrank`, `deal`, `warp` |
+
+The GPU stops a case and Forge replays it when the case needs:
+
+- more than 8 KiB of memory, 32 written storage slots or 64 journal entries,
+- call depth 4 or more, or more than 1 KiB of returndata or 256 bytes of output,
+- an unsupported cheatcode, a call with value, a precompile, `create`, `delegatecall`, or code that is not a project artifact.
+
+## Not supported
+
+These tests are skipped. Run them with `forge test`.
+
+- Tests with dynamic parameters (`bytes`, `string`, arrays, tuples).
+- Projects without `via_ir`, forked state, inline configuration, `beforeTestSetup`.
+
+## Limits
+
+- No gas metering. A test whose result depends on gas can disagree with Forge.
+- The input distribution is not Forge's. The same seed does not give the same cases as `forge test`.
+- No shrinking. The tool reports every failing case, not one minimal case.
+- A GPU fault other than out of memory fails the run.
+
+## Tests
+
+```sh
+cargo test --release
+```
+
+The tests compare GPU status, output and verdict with Forge on the fixtures in `fixtures/arithmetic`. They need a GPU.
+
+## Layout
+
+| Path | Content |
+| --- | --- |
+| `src/reference.rs` | Forge runner, setup, replay, contract discovery |
+| `src/translate.rs` | Yul to CUDA C++ |
+| `src/inputs.rs` | Philox calldata generator |
+| `src/campaign.rs` | Batches, replay, report |
+| `src/gpu.rs` | Rust side of the C ABI, module cache |
+| `runtime/evm.cuh` | Device EVM semantics |
+| `runtime/runtime.cpp` | NVRTC compile, module load, launch |
