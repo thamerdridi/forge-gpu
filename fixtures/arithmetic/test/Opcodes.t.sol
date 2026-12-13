@@ -45,4 +45,28 @@ contract OpcodesTest {
             return(0x00, 0x20)
         }
     }
+
+    function testFuzz_Memory(uint256 a, uint256 b, uint256 c) public pure {
+        assembly {
+            mstore(0x00, a)
+            mstore(0x20, b)
+            mstore(0x40, c)
+            mstore(0x60, xor(a, c))
+            mstore(0x80, not(b))
+            // Keccak padding boundaries and a zero-size hash far beyond the memory bound.
+            mstore(0x300, keccak256(0x00, 135))
+            mstore(0x320, keccak256(0x00, 136))
+            mstore(0x340, keccak256(0x01, 137))
+            mstore(0x360, keccak256(0x00, mod(a, 161)))
+            mstore(0x380, keccak256(mod(b, 100000), 0))
+            mstore8(add(0x20, mod(b, 32)), c)
+            calldatacopy(0x200, mod(c, 0x80), 0x60)
+            mcopy(add(0x10, mod(a, 0x40)), 0x00, 0x80)
+            mcopy(0x00, add(0x08, mod(c, 0x20)), 0x40)
+            mstore(0x3a0, mload(0x30))
+            mstore(0x3c0, keccak256(0x00, 0x260))
+            mstore(0x3e0, mload(0x200))
+            return(0x300, 0x100)
+        }
+    }
 }

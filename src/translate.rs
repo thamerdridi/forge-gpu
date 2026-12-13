@@ -73,6 +73,10 @@ const BUILTINS: &[Builtin] = &[
     context("callvalue", 0, 1),
     context("mload", 1, 1),
     context("mstore", 2, 0),
+    context("mstore8", 2, 0),
+    context("mcopy", 3, 0),
+    context("calldatacopy", 3, 0),
+    context("keccak256", 2, 1),
     context("return", 2, 0),
     context("revert", 2, 0),
     context("stop", 0, 0),
@@ -513,6 +517,7 @@ mod tests {
             "testFuzz_Arithmetic(uint256,uint256,uint256)",
             "testFuzz_Bitwise(uint256,uint256,uint256)",
             "testFuzz_Loop(uint256,uint256,uint256)",
+            "testFuzz_Memory(uint256,uint256,uint256)",
         ] {
             let selector = Selector::from_slice(&keccak256(signature)[..4]);
             let module = Module::compile(&translate(&deployed, selector).unwrap()).unwrap();

@@ -283,8 +283,11 @@ __device__ void halt(Context& ctx, u32 status) {
 
 __device__ void evm_unsupported(Context& ctx) { halt(ctx, STATUS_UNSUPPORTED); }
 
-// Expands memory to cover [offset, offset + size) and zeroes newly visible bytes.
+// Expands memory to cover [offset, offset + size) and zeroes newly visible bytes. A zero-size
+// access never expands memory, whatever its offset.
 __device__ bool memory_range(Context& ctx, const Word& offset, u32 size, u32& start) {
+    start = 0;
+    if (size == 0) return true;
     u64 end = (u64)offset.limb[0] + size;
     if (!fits_u32(offset) || end > ctx.memory_capacity) {
         halt(ctx, STATUS_OVERFLOW);
@@ -295,6 +298,14 @@ __device__ bool memory_range(Context& ctx, const Word& offset, u32 size, u32& st
     if (rounded > ctx.memory_size) ctx.memory_size = rounded;
     start = offset.limb[0];
     return true;
+}
+
+// Reads a size operand. A size beyond the memory bound stops the case for CPU replay.
+__device__ bool memory_size_operand(Context& ctx, const Word& size, u32& result) {
+    result = size.limb[0];
+    if (fits_u32(size)) return true;
+    halt(ctx, STATUS_OVERFLOW);
+    return false;
 }
 
 __device__ void evm_mstore(Context& ctx, Word offset, Word value) {
@@ -324,21 +335,111 @@ __device__ void evm_calldataload(Context& ctx, Word offset, Word& result) {
     }
 }
 
+__constant__ u64 KECCAK_ROUND_CONSTANTS[24] = {
+    0x0000000000000001ull, 0x0000000000008082ull, 0x800000000000808aull, 0x8000000080008000ull,
+    0x000000000000808bull, 0x0000000080000001ull, 0x8000000080008081ull, 0x8000000000008009ull,
+    0x000000000000008aull, 0x0000000000000088ull, 0x0000000080008009ull, 0x000000008000000aull,
+    0x000000008000808bull, 0x800000000000008bull, 0x8000000000008089ull, 0x8000000000008003ull,
+    0x8000000000008002ull, 0x8000000000000080ull, 0x000000000000800aull, 0x800000008000000aull,
+    0x8000000080008081ull, 0x8000000000008080ull, 0x0000000080000001ull, 0x8000000080008008ull};
+__constant__ int KECCAK_ROTATIONS[24] = {1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14,
+                                         27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44};
+__constant__ int KECCAK_LANES[24] = {10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4,
+                                     15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1};
+
+__device__ u64 rotate_left(u64 value, int shift) { return (value << shift) | (value >> (64 - shift)); }
+
+__device__ void keccak_permute(u64* state) {
+    u64 columns[5];
+    for (int round = 0; round < 24; ++round) {
+        for (int column = 0; column < 5; ++column) {
+            columns[column] = state[column] ^ state[column + 5] ^ state[column + 10] ^ state[column + 15] ^
+                              state[column + 20];
+        }
+        for (int column = 0; column < 5; ++column) {
+            u64 mixed = columns[(column + 4) % 5] ^ rotate_left(columns[(column + 1) % 5], 1);
+            for (int row = 0; row < 25; row += 5) state[row + column] ^= mixed;
+        }
+        u64 carried = state[1];
+        for (int index = 0; index < 24; ++index) {
+            int lane = KECCAK_LANES[index];
+            u64 previous = state[lane];
+            state[lane] = rotate_left(carried, KECCAK_ROTATIONS[index]);
+            carried = previous;
+        }
+        for (int row = 0; row < 25; row += 5) {
+            for (int column = 0; column < 5; ++column) columns[column] = state[row + column];
+            for (int column = 0; column < 5; ++column) {
+                state[row + column] ^= ~columns[(column + 1) % 5] & columns[(column + 2) % 5];
+            }
+        }
+        state[0] ^= KECCAK_ROUND_CONSTANTS[round];
+    }
+}
+
+// Ethereum Keccak-256 with rate 136 and the original 0x01 padding.
+__device__ Word keccak(const u8* data, u32 length) {
+    u64 state[25] = {0};
+    u32 offset = 0;
+    for (; length - offset >= 136; offset += 136) {
+        for (u32 index = 0; index < 136; ++index) state[index / 8] ^= (u64)data[offset + index] << (8 * (index % 8));
+        keccak_permute(state);
+    }
+    u32 remaining = length - offset;
+    for (u32 index = 0; index < remaining; ++index) state[index / 8] ^= (u64)data[offset + index] << (8 * (index % 8));
+    state[remaining / 8] ^= 0x01ull << (8 * (remaining % 8));
+    state[135 / 8] ^= 0x80ull << (8 * (135 % 8));
+    keccak_permute(state);
+    Word result = word_zero();
+    for (int index = 0; index < 32; ++index) {
+        u32 byte = (state[index / 8] >> (8 * (index % 8))) & 0xff;
+        result.limb[7 - index / 4] |= byte << (24 - 8 * (index % 4));
+    }
+    return result;
+}
+
+__device__ void evm_keccak256(Context& ctx, Word offset, Word size, Word& result) {
+    u32 length, start;
+    if (!memory_size_operand(ctx, size, length) || !memory_range(ctx, offset, length, start)) return;
+    result = keccak(ctx.memory + start, length);
+}
+
+__device__ void evm_mstore8(Context& ctx, Word offset, Word value) {
+    u32 start;
+    if (memory_range(ctx, offset, 1, start)) ctx.memory[start] = (u8)value.limb[0];
+}
+
+__device__ void evm_calldatacopy(Context& ctx, Word destination, Word offset, Word size) {
+    u32 length, start;
+    if (!memory_size_operand(ctx, size, length) || !memory_range(ctx, destination, length, start)) return;
+    for (u32 index = 0; index < length; ++index) {
+        u64 position = (u64)offset.limb[0] + index;
+        ctx.memory[start + index] = fits_u32(offset) && position < ctx.calldata_size ? ctx.calldata[position] : 0;
+    }
+}
+
+__device__ void evm_mcopy(Context& ctx, Word destination, Word source, Word size) {
+    u32 length, target, origin;
+    if (!memory_size_operand(ctx, size, length) || !memory_range(ctx, source, length, origin) ||
+        !memory_range(ctx, destination, length, target)) {
+        return;
+    }
+    if (target < origin) {
+        for (u32 index = 0; index < length; ++index) ctx.memory[target + index] = ctx.memory[origin + index];
+    } else {
+        for (u32 index = length; index > 0; --index) ctx.memory[target + index - 1] = ctx.memory[origin + index - 1];
+    }
+}
+
 __device__ void evm_calldatasize(Context& ctx, Word& result) { result = word_from_u32(ctx.calldata_size); }
 
 __device__ void evm_callvalue(Context& ctx, Word& result) { result = word_zero(); }
 
 __device__ void finish(Context& ctx, u32 status, const Word& offset, const Word& size) {
-    if (!is_zero(size)) {
-        u32 start;
-        if (!fits_u32(size)) {
-            halt(ctx, STATUS_OVERFLOW);
-            return;
-        }
-        if (!memory_range(ctx, offset, size.limb[0], start)) return;
-        ctx.output_offset = start;
-        ctx.output_size = size.limb[0];
-    }
+    u32 length, start;
+    if (!memory_size_operand(ctx, size, length) || !memory_range(ctx, offset, length, start)) return;
+    ctx.output_offset = start;
+    ctx.output_size = length;
     halt(ctx, status);
 }
 
