@@ -9,7 +9,7 @@ use crate::{
 };
 use alloy_dyn_abi::JsonAbiExt;
 use alloy_json_abi::Function;
-use alloy_primitives::{Bytes, U256};
+use alloy_primitives::{B256, Bytes, U256, keccak256};
 use eyre::Result;
 use std::{
     collections::BTreeSet,
@@ -51,6 +51,10 @@ pub struct Report {
     pub rejected_too_many: Option<u32>,
     /// Why the test runs without GPU kernel, when it does.
     pub cpu_only: Option<String>,
+    /// Cache key of the compiled module.
+    pub module_key: Option<B256>,
+    /// Cases per launch after the device memory bound.
+    pub batch: u64,
     #[serde(skip)]
     pub cache_hit: bool,
     #[serde(skip)]
@@ -96,6 +100,16 @@ pub fn dictionary(fixture: &Fixture) -> Vec<U256> {
     values.into_iter().collect()
 }
 
+/// Hash of the dictionary, for the manifest.
+pub fn dictionary_hash(dictionary: &[U256]) -> B256 {
+    keccak256(
+        dictionary
+            .iter()
+            .flat_map(|value| value.to_be_bytes::<32>())
+            .collect::<Vec<_>>(),
+    )
+}
+
 pub fn run(
     project: &Project,
     fixture: &Fixture,
@@ -117,8 +131,9 @@ pub fn run(
         .and_then(|source| Module::cached(&source, &cache));
     report.compile_time = started.elapsed();
     let mut module = match module {
-        Ok((module, cache_hit)) => {
+        Ok((module, cache_hit, key)) => {
             report.cache_hit = cache_hit;
+            report.module_key = Some(key);
             Some(module)
         }
         Err(error) => {
@@ -135,6 +150,7 @@ pub fn run(
         Some(module) => batch.min(module.capacity(stride)?),
         None => batch,
     };
+    report.batch = batch;
     while report.accepted < runs && report.rejected_too_many.is_none() {
         let count = (runs - report.accepted).min(batch);
         let calldata: Vec<Bytes> = (next_id..next_id + count)

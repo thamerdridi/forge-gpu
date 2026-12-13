@@ -96,6 +96,20 @@ extern "C" int forge_gpu_target(char* target, size_t target_capacity, char* erro
     }
 }
 
+extern "C" int forge_gpu_device(char* name, size_t name_capacity, int* driver_version, char* error,
+                                size_t error_capacity) {
+    try {
+        CHECK(cuInit(0));
+        CUdevice device = 0;
+        CHECK(cuDeviceGet(&device, 0));
+        CHECK(cuDeviceGetName(name, int(name_capacity), device));
+        CHECK(cuDriverGetVersion(driver_version));
+        return FORGE_GPU_OK;
+    } catch (const std::exception& exception) {
+        return fail(exception, error, error_capacity);
+    }
+}
+
 extern "C" int forge_gpu_compile(const char* source, uint8_t** cubin, size_t* cubin_size, char* error,
                                  size_t error_capacity) {
     try {

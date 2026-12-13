@@ -131,6 +131,14 @@ async fn main() -> eyre::Result<()> {
                 };
                 let contracts = project.contracts(&fixture)?;
                 let dictionary = campaign::dictionary(&fixture);
+                let snapshot = fixture.snapshot();
+                let code_hashes: serde_json::Map<_, _> = contracts
+                    .iter()
+                    .map(|contract| {
+                        let code_hash = snapshot.accounts[&contract.address].code_hash;
+                        (contract.address.to_string(), serde_json::json!(code_hash))
+                    })
+                    .collect();
                 for function in functions {
                     let signature = function.signature();
                     let generator = match inputs::Generator::new(
@@ -208,14 +216,37 @@ async fn main() -> eyre::Result<()> {
                     if report.failures.len() > 5 {
                         println!("    {} more failing cases", report.failures.len() - 5);
                     }
-                    reports.insert(
-                        format!("{}:{signature}", artifact.identifier()),
-                        serde_json::to_value(&report)?,
-                    );
+                    let mut entry = serde_json::to_value(&report)?;
+                    entry["contract"] = serde_json::json!(artifact.name);
+                    entry["signature"] = serde_json::json!(signature);
+                    entry["selector"] = serde_json::json!(function.selector());
+                    entry["fingerprint"] = serde_json::json!(snapshot.fingerprint()?);
+                    entry["dictionary_hash"] =
+                        serde_json::json!(campaign::dictionary_hash(&dictionary));
+                    entry["code_hashes"] = serde_json::json!(code_hashes);
+                    entry["compiler"] = serde_json::json!({
+                        "solc": artifact.version.to_string(),
+                        "evm_version": config.evm_version.to_string(),
+                        "optimizer_runs": config.optimizer_runs,
+                        "via_ir": config.via_ir,
+                    });
+                    reports.insert(format!("{}:{signature}", artifact.identifier()), entry);
                 }
             }
             if let Some(path) = report_path {
-                let manifest = serde_json::json!({ "seed": seed, "runs": runs, "tests": reports });
+                let (device, driver_version) = gpu::device()?;
+                let manifest = serde_json::json!({
+                    "forge_gpu": env!("CARGO_PKG_VERSION"),
+                    "foundry": "v1.5.1",
+                    "generator_version": inputs::GENERATOR_VERSION,
+                    "seed": seed,
+                    "runs": runs,
+                    "validate": validate,
+                    "target": gpu::target()?,
+                    "device": device,
+                    "driver_version": driver_version,
+                    "tests": reports,
+                });
                 std::fs::write(path, serde_json::to_vec_pretty(&manifest)?)?;
             }
             if failed {

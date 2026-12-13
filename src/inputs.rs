@@ -6,6 +6,10 @@ use alloy_json_abi::Function;
 use alloy_primitives::{Bytes, U256, keccak256};
 use eyre::{Result, bail};
 
+/// Changes whenever the draw order or the value distribution changes. A manifest with another
+/// version cannot regenerate its cases.
+pub const GENERATOR_VERSION: u32 = 1;
+
 /// Philox4x32 with 10 rounds, as published with Random123.
 pub fn philox(counter: [u32; 4], key: [u32; 2]) -> [u32; 4] {
     let (mut counter, mut key) = (counter, key);

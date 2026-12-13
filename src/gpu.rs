@@ -1,7 +1,7 @@
 //! Rust side of the C ABI in runtime/runtime.h.
 
 use crate::reference::Verdict;
-use alloy_primitives::{Bytes, hex, keccak256};
+use alloy_primitives::{B256, Bytes, hex, keccak256};
 use eyre::{Result, bail};
 use foundry_evm::{
     constants::MAGIC_ASSUME, decode::RevertDecoder, revm::interpreter::InstructionResult,
@@ -90,6 +90,13 @@ unsafe extern "C" {
         error: *mut c_char,
         error_capacity: usize,
     ) -> c_int;
+    fn forge_gpu_device(
+        name: *mut c_char,
+        name_capacity: usize,
+        driver_version: *mut c_int,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> c_int;
     fn forge_gpu_compile(
         source: *const c_char,
         cubin: *mut *mut u8,
@@ -151,6 +158,27 @@ pub fn target() -> Result<String> {
         .into_owned())
 }
 
+/// The name of the device and the CUDA driver version, for example 12080 for 12.8.
+pub fn device() -> Result<(String, i32)> {
+    let mut name = vec![0 as c_char; 256];
+    let mut driver_version = 0;
+    let mut error = vec![0 as c_char; ERROR_CAPACITY];
+    let status = unsafe {
+        forge_gpu_device(
+            name.as_mut_ptr(),
+            name.len(),
+            &mut driver_version,
+            error.as_mut_ptr(),
+            error.len(),
+        )
+    };
+    check(status, &error)?;
+    let name = unsafe { CStr::from_ptr(name.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    Ok((name, driver_version))
+}
+
 fn compile(source: &str) -> Result<Vec<u8>> {
     let source = CString::new(source)?;
     let mut cubin = std::ptr::null_mut();
@@ -179,10 +207,10 @@ impl Module {
     }
 
     /// Loads the module of `source` from the cache directory, or compiles and publishes it.
-    /// Returns true on a cache hit. A file is the Keccak hash of the cubin, then the cubin. It
+    /// Returns the module, true on a cache hit, and the cache key. A file is the Keccak hash of the cubin, then the cubin. It
     /// appears under its final name only once complete, so concurrent builds never read a
     /// partial file. A file that fails its checksum or fails to load is rebuilt once.
-    pub fn cached(source: &str, directory: &Path) -> Result<(Self, bool)> {
+    pub fn cached(source: &str, directory: &Path) -> Result<(Self, bool, B256)> {
         let key = keccak256(
             [
                 &SCHEMA_VERSION.to_le_bytes(),
@@ -198,14 +226,14 @@ impl Module {
             && keccak256(&bytes[32..]) == bytes[..32]
             && let Ok(module) = Self::load(&bytes[32..])
         {
-            return Ok((module, true));
+            return Ok((module, true, key));
         }
         let cubin = compile(source)?;
         fs::create_dir_all(directory)?;
         let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
         fs::write(&temporary, [keccak256(&cubin).as_slice(), &cubin].concat())?;
         fs::rename(&temporary, &path)?;
-        Ok((Self::load(&cubin)?, false))
+        Ok((Self::load(&cubin)?, false, key))
     }
 
     fn load(cubin: &[u8]) -> Result<Self> {
