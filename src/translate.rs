@@ -446,9 +446,10 @@ fn function_name(name: &str) -> String {
 mod tests {
     use super::*;
     use crate::{
-        gpu::{Module, STATUS_RETURN},
+        gpu::{Module, STATUS_OVERFLOW, STATUS_RETURN, STATUS_REVERT},
         reference::Project,
     };
+    use alloy_dyn_abi::{DynSolValue, JsonAbiExt};
     use alloy_primitives::{Bytes, bytes, keccak256};
     use std::path::Path;
 
@@ -540,5 +541,66 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Valid encodings, encodings with one corrupted word, truncated and extended calldata.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dynamic_inputs_match_the_evm() {
+        let project = Project::load(Path::new("fixtures/arithmetic"))
+            .await
+            .unwrap();
+        let (_, contract) = project.test_contract("DynamicTest").unwrap();
+        let function = &contract.abi.function("testFuzz_Dynamic").unwrap()[0];
+        let deployed = project.deployed_yul("DynamicTest").unwrap();
+        let module = Module::compile(&translate(&deployed, function.selector()).unwrap()).unwrap();
+        let fixture = project.setup("DynamicTest").unwrap();
+        let mut calldata = Vec::new();
+        for data_length in [0u8, 1, 31, 32, 33, 64, 100] {
+            for values_length in [0, 1, 2, 5, 20] {
+                let data = DynSolValue::Bytes((0..data_length).collect());
+                let values = (0..values_length)
+                    .map(|index| DynSolValue::Uint(U256::MAX - U256::from(index), 256))
+                    .collect();
+                let valid = function
+                    .abi_encode_input(&[data, DynSolValue::Array(values)])
+                    .unwrap();
+                for word in 0..(valid.len() - 4) / 32 {
+                    for replacement in [
+                        U256::ZERO,
+                        U256::from(0x20),
+                        U256::from(0x40),
+                        U256::from(1) << 64,
+                        U256::MAX,
+                    ] {
+                        let mut corrupted = valid.clone();
+                        corrupted[4 + word * 32..][..32]
+                            .copy_from_slice(&replacement.to_be_bytes::<32>());
+                        calldata.push(Bytes::from(corrupted));
+                    }
+                }
+                calldata.push(Bytes::from(valid[..valid.len() - 1].to_vec()));
+                calldata.push(Bytes::from([valid.as_slice(), &[0xff]].concat()));
+                calldata.push(Bytes::from(valid));
+            }
+        }
+        let results = module.run(&calldata).unwrap();
+        let mut on_gpu = 0;
+        for (case, result) in calldata.iter().zip(results) {
+            if result.status == STATUS_OVERFLOW {
+                continue;
+            }
+            let expected = project.call(&fixture, case.clone()).unwrap();
+            let status = if expected.reverted {
+                STATUS_REVERT
+            } else {
+                STATUS_RETURN
+            };
+            assert_eq!(
+                (result.status, result.output()),
+                (status, expected.result.as_ref())
+            );
+            on_gpu += 1;
+        }
+        assert!(on_gpu * 2 > calldata.len());
     }
 }
