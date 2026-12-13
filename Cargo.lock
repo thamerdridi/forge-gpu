@@ -3167,6 +3167,8 @@ dependencies = [
  "foundry-compilers",
  "foundry-config",
  "foundry-evm",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

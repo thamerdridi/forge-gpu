@@ -1,4 +1,5 @@
 mod reference;
+mod snapshot;
 
 use clap::{Parser, Subcommand};
 use foundry_common::TestFunctionExt;
@@ -17,6 +18,11 @@ struct Cli {
 enum Command {
     /// List fuzz tests with their selectors.
     List,
+    /// Run setup and print the fingerprint of the resulting snapshot.
+    Snapshot {
+        #[arg(long)]
+        contract: String,
+    },
 }
 
 #[tokio::main]
@@ -39,6 +45,11 @@ async fn main() -> eyre::Result<()> {
                     );
                 }
             }
+        }
+        Command::Snapshot { contract } => {
+            let snapshot = project.setup(&contract)?.snapshot();
+            println!("{} accounts", snapshot.accounts.len());
+            println!("fingerprint {}", snapshot.fingerprint()?);
         }
     }
     Ok(())
