@@ -1,14 +1,17 @@
 //! Reference execution through the pinned Foundry v1.5.1 runner.
 
 use crate::snapshot::{Account, Snapshot};
-use alloy_primitives::{Address, U256, address};
+use alloy_primitives::{Address, Bytes, U256, address};
 use eyre::{OptionExt, Result, bail};
 use forge::{MultiContractRunner, MultiContractRunnerBuilder};
 use foundry_common::{TestFunctionExt, compile::ProjectCompiler};
 use foundry_compilers::multi::MultiCompiler;
 use foundry_config::Config;
 use foundry_evm::{
-    backend::Backend, constants::CALLER, executors::Executor, opts::EvmOpts,
+    backend::Backend,
+    constants::{CALLER, CHEATCODE_ADDRESS, MAGIC_ASSUME},
+    executors::Executor,
+    opts::EvmOpts,
     revm::database::AccountState,
 };
 use std::{path::Path, sync::Arc};
@@ -23,6 +26,13 @@ pub struct Project {
 pub struct Fixture {
     pub executor: Executor,
     pub address: Address,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Verdict {
+    Pass,
+    Fail(String),
+    Reject,
 }
 
 impl Project {
@@ -122,6 +132,35 @@ impl Project {
         }
         Ok(Fixture { executor, address })
     }
+
+    /// Runs one case on an isolated copy of the post-setup state. Mirrors
+    /// `FuzzedExecutor::single_fuzz` in Foundry v1.5.1, which is private.
+    pub fn replay(&self, fixture: &Fixture, calldata: Bytes) -> Result<Verdict> {
+        let tcfg = &self.runner.tcfg;
+        let mut call =
+            fixture
+                .executor
+                .call_raw(tcfg.sender, fixture.address, calldata, U256::ZERO)?;
+        if call.result.as_ref() == MAGIC_ASSUME {
+            return Ok(Verdict::Reject);
+        }
+        let tolerated_revert = !tcfg.config.fuzz.fail_on_revert
+            && call.reverter.is_some_and(|reverter| {
+                reverter != fixture.address && reverter != CHEATCODE_ADDRESS
+            });
+        if tolerated_revert
+            || fixture
+                .executor
+                .is_raw_call_mut_success(fixture.address, &mut call, false)
+        {
+            return Ok(Verdict::Pass);
+        }
+        let reason = self
+            .runner
+            .revert_decoder
+            .maybe_decode(&call.result, call.exit_reason);
+        Ok(Verdict::Fail(reason.unwrap_or_default()))
+    }
 }
 
 impl Fixture {
@@ -176,5 +215,55 @@ mod tests {
         let first = first.setup("ArithmeticTest").unwrap().snapshot();
         let second = second.setup("ArithmeticTest").unwrap().snapshot();
         assert_eq!(first.fingerprint().unwrap(), second.fingerprint().unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replay_matches_forge_verdicts() {
+        let project = Project::load(Path::new("fixtures/arithmetic"))
+            .await
+            .unwrap();
+        let fixture = project.setup("ArithmeticTest").unwrap();
+        let overflow = Verdict::Fail("panic: arithmetic underflow or overflow (0x11)".to_string());
+        let cases = [
+            // testFuzz_CheckedAdd(1, 2)
+            (
+                alloy_primitives::bytes!(
+                    "6b60a858"
+                    "0000000000000000000000000000000000000000000000000000000000000001"
+                    "0000000000000000000000000000000000000000000000000000000000000002"
+                ),
+                Verdict::Pass,
+            ),
+            // testFuzz_CheckedAdd(2^128 - 1, 1)
+            (
+                alloy_primitives::bytes!(
+                    "6b60a858"
+                    "00000000000000000000000000000000ffffffffffffffffffffffffffffffff"
+                    "0000000000000000000000000000000000000000000000000000000000000001"
+                ),
+                overflow.clone(),
+            ),
+            // Counterexample reported by forge 1.5.1 with fuzz seed 0x1.
+            (
+                alloy_primitives::bytes!(
+                    "6b60a858"
+                    "0000000000000000000000000000000000000000000000000002f06af48f7892"
+                    "00000000000000000000000000000000ffffffffffffffffffffffffffffffff"
+                ),
+                overflow,
+            ),
+            // testFuzz_AssumeNonZero(0, 1)
+            (
+                alloy_primitives::bytes!(
+                    "40bcb0ea"
+                    "0000000000000000000000000000000000000000000000000000000000000000"
+                    "0000000000000000000000000000000000000000000000000000000000000001"
+                ),
+                Verdict::Reject,
+            ),
+        ];
+        for (calldata, verdict) in cases {
+            assert_eq!(project.replay(&fixture, calldata).unwrap(), verdict);
+        }
     }
 }
