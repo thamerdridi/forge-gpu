@@ -30,3 +30,6 @@ solar-sema = { package = "solar-sema", git = "https://github.com/paradigmxyz/sol
 
 [profile.dev.package."*"]
 debug = false
+
+[build-dependencies]
+cc = "1.2.46"

@@ -1,7 +1,10 @@
+mod gpu;
 mod reference;
 mod snapshot;
+mod translate;
+mod yul;
 
-use alloy_primitives::Bytes;
+use alloy_primitives::{Bytes, Selector};
 use clap::{Parser, Subcommand};
 use foundry_common::TestFunctionExt;
 use std::path::PathBuf;
@@ -30,6 +33,22 @@ enum Command {
         contract: String,
         #[arg(long)]
         calldata: Bytes,
+    },
+    /// Print the CUDA C++ source generated for one test.
+    Translate {
+        #[arg(long)]
+        contract: String,
+        #[arg(long)]
+        selector: Selector,
+    },
+    /// Run cases on the GPU and on Forge, and print both verdicts.
+    Compare {
+        #[arg(long)]
+        contract: String,
+        #[arg(long)]
+        selector: Selector,
+        #[arg(long, required = true)]
+        calldata: Vec<Bytes>,
     },
 }
 
@@ -62,6 +81,25 @@ async fn main() -> eyre::Result<()> {
         Command::Replay { contract, calldata } => {
             let fixture = project.setup(&contract)?;
             println!("{:?}", project.replay(&fixture, calldata)?);
+        }
+        Command::Translate { contract, selector } => {
+            let deployed = project.deployed_yul(&contract)?;
+            print!("{}", translate::translate(&deployed, selector)?);
+        }
+        Command::Compare {
+            contract,
+            selector,
+            calldata,
+        } => {
+            let deployed = project.deployed_yul(&contract)?;
+            let module = gpu::Module::compile(&translate::translate(&deployed, selector)?)?;
+            let results = module.run(&calldata)?;
+            let fixture = project.setup(&contract)?;
+            for (case, result) in calldata.into_iter().zip(results) {
+                let gpu = result.verdict(&project.runner.revert_decoder);
+                let forge = project.replay(&fixture, case.clone())?;
+                println!("{case}\n  gpu {gpu:?}\n  forge {forge:?}");
+            }
         }
     }
     Ok(())

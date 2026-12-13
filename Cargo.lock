@@ -3160,6 +3160,7 @@ name = "forge-gpu"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
+ "cc",
  "clap",
  "eyre",
  "forge",

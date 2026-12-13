@@ -1,11 +1,16 @@
 //! Reference execution through the pinned Foundry v1.5.1 runner.
 
-use crate::snapshot::{Account, Snapshot};
+use crate::{
+    snapshot::{Account, Snapshot},
+    yul,
+};
 use alloy_primitives::{Address, Bytes, U256, address};
 use eyre::{OptionExt, Result, bail};
-use forge::{MultiContractRunner, MultiContractRunnerBuilder};
+use forge::{MultiContractRunner, MultiContractRunnerBuilder, multi_runner::TestContract};
 use foundry_common::{TestFunctionExt, compile::ProjectCompiler};
-use foundry_compilers::multi::MultiCompiler;
+use foundry_compilers::{
+    ArtifactId, artifacts::output_selection::OutputSelection, multi::MultiCompiler, solc::Solc,
+};
 use foundry_config::Config;
 use foundry_evm::{
     backend::Backend,
@@ -14,7 +19,7 @@ use foundry_evm::{
     opts::EvmOpts,
     revm::database::AccountState,
 };
-use std::{path::Path, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 /// `forge::runner::LIBRARY_DEPLOYER`, private in Foundry v1.5.1.
 const LIBRARY_DEPLOYER: Address = address!("0x1F95D37F27EA0dEA9C252FC09D5A6eaA97647353");
@@ -36,6 +41,66 @@ pub enum Verdict {
 }
 
 impl Project {
+    pub fn test_contract(&self, contract_name: &str) -> Result<(&ArtifactId, &TestContract)> {
+        self.runner
+            .contracts
+            .iter()
+            .find(|(artifact, _)| artifact.name == contract_name)
+            .ok_or_eyre("test contract not found")
+    }
+
+    /// Returns the optimized Yul of the deployed test contract. The input mirrors the project's
+    /// solc input. The output selection names the contract, because solc 0.8.28 fails on a
+    /// wildcard IR AST selection when a source contains an interface.
+    pub fn deployed_yul(&self, contract_name: &str) -> Result<yul::Object> {
+        let (artifact, contract) = self.test_contract(contract_name)?;
+        let config = &self.runner.tcfg.config;
+        if !config.via_ir {
+            bail!("GPU compilation requires via_ir, run this project with forge");
+        }
+        let source = artifact.source.to_string_lossy().into_owned();
+        let mut input = config
+            .project()?
+            .standard_json_input(&config.root.join(&artifact.source))?;
+        let outputs = vec![
+            "irOptimizedAst".to_string(),
+            "evm.bytecode.object".to_string(),
+        ];
+        input.settings.output_selection = OutputSelection(BTreeMap::from([(
+            source.clone(),
+            BTreeMap::from([(artifact.name.clone(), outputs)]),
+        )]));
+        let output: serde_json::Value =
+            Solc::find_or_install(&artifact.version)?.compile_as(&input)?;
+        if let Some(error) = output["errors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|error| error["severity"] == "error")
+        {
+            bail!("solc: {}", error["formattedMessage"]);
+        }
+        let compiled = &output["contracts"][&source][&artifact.name];
+        let bytecode: Bytes = compiled["evm"]["bytecode"]["object"]
+            .as_str()
+            .unwrap_or_default()
+            .parse()?;
+        if bytecode != contract.bytecode {
+            bail!("optimized Yul does not match the test artifact, run this contract with forge");
+        }
+        let object: yul::Object = serde_json::from_value(compiled["irOptimizedAst"].clone())?;
+        object
+            .sub_objects
+            .into_iter()
+            .find_map(|sub_object| match sub_object {
+                yul::SubObject::YulObject(deployed) if deployed.name.ends_with("_deployed") => {
+                    Some(deployed)
+                }
+                _ => None,
+            })
+            .ok_or_eyre("deployed Yul object not found")
+    }
+
     /// Loads and compiles the project the same way as `forge test`.
     pub async fn load(root: &Path) -> Result<Self> {
         let figment = Config::figment_with_root(root);
@@ -64,11 +129,7 @@ impl Project {
     /// v1.5.1, which is private.
     pub fn setup(&self, contract_name: &str) -> Result<Fixture> {
         let runner = &self.runner;
-        let (artifact, contract) = runner
-            .contracts
-            .iter()
-            .find(|(artifact, _)| artifact.name == contract_name)
-            .ok_or_eyre("test contract not found")?;
+        let (artifact, contract) = self.test_contract(contract_name)?;
         if runner
             .tcfg
             .inline_config

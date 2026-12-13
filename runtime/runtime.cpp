@@ -1,0 +1,133 @@
+#include "runtime.h"
+
+#include <cuda.h>
+#include <nvrtc.h>
+
+#include <algorithm>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+struct ForgeGpuModule {
+    CUdevice device = 0;
+    CUcontext context = nullptr;
+    CUmodule module = nullptr;
+    CUfunction kernel = nullptr;
+
+    ~ForgeGpuModule() {
+        if (module) cuModuleUnload(module);
+        if (context) cuDevicePrimaryCtxRelease(device);
+    }
+};
+
+namespace {
+
+void check(CUresult result, const char* call) {
+    if (result == CUDA_SUCCESS) return;
+    const char* message = nullptr;
+    cuGetErrorString(result, &message);
+    throw std::runtime_error(std::string(call) + ": " + (message ? message : "unknown CUDA error"));
+}
+
+void check(nvrtcResult result, const char* call) {
+    if (result != NVRTC_SUCCESS) throw std::runtime_error(std::string(call) + ": " + nvrtcGetErrorString(result));
+}
+
+#define CHECK(call) check(call, #call)
+
+int fail(const std::exception& exception, char* error, size_t capacity) {
+    if (capacity > 0) {
+        std::strncpy(error, exception.what(), capacity - 1);
+        error[capacity - 1] = '\0';
+    }
+    return FORGE_GPU_ERROR;
+}
+
+struct Program {
+    nvrtcProgram handle = nullptr;
+    ~Program() { nvrtcDestroyProgram(&handle); }
+};
+
+struct DeviceBuffer {
+    CUdeviceptr pointer = 0;
+    explicit DeviceBuffer(size_t size) { CHECK(cuMemAlloc(&pointer, std::max<size_t>(size, 1))); }
+    ~DeviceBuffer() { cuMemFree(pointer); }
+};
+
+}  // namespace
+
+extern "C" int forge_gpu_module_create(const char* source, ForgeGpuModule** out, char* error, size_t error_capacity) {
+    try {
+        CHECK(cuInit(0));
+        auto module = std::make_unique<ForgeGpuModule>();
+        CHECK(cuDeviceGet(&module->device, 0));
+        int major = 0;
+        int minor = 0;
+        CHECK(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, module->device));
+        CHECK(cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, module->device));
+
+        Program program;
+        CHECK(nvrtcCreateProgram(&program.handle, source, "forge_gpu.cu", 0, nullptr, nullptr));
+        std::string architecture = "--gpu-architecture=sm_" + std::to_string(major) + std::to_string(minor);
+        const char* options[] = {architecture.c_str(), "--std=c++17"};
+        if (nvrtcCompileProgram(program.handle, 2, options) != NVRTC_SUCCESS) {
+            size_t log_size = 0;
+            CHECK(nvrtcGetProgramLogSize(program.handle, &log_size));
+            std::string log(log_size, '\0');
+            CHECK(nvrtcGetProgramLog(program.handle, log.data()));
+            throw std::runtime_error("NVRTC compilation failed:\n" + log);
+        }
+        size_t cubin_size = 0;
+        CHECK(nvrtcGetCUBINSize(program.handle, &cubin_size));
+        std::vector<char> cubin(cubin_size);
+        CHECK(nvrtcGetCUBIN(program.handle, cubin.data()));
+
+        CHECK(cuDevicePrimaryCtxRetain(&module->context, module->device));
+        CHECK(cuCtxSetCurrent(module->context));
+        CHECK(cuModuleLoadData(&module->module, cubin.data()));
+        CHECK(cuModuleGetFunction(&module->kernel, module->module, "forge_gpu_kernel"));
+        *out = module.release();
+        return FORGE_GPU_OK;
+    } catch (const std::exception& exception) {
+        return fail(exception, error, error_capacity);
+    }
+}
+
+extern "C" int forge_gpu_module_launch(ForgeGpuModule* module, const ForgeGpuBatch* batch, char* error,
+                                       size_t error_capacity) {
+    try {
+        if (batch->schema_version != FORGE_GPU_SCHEMA_VERSION) throw std::runtime_error("unsupported batch schema");
+        if (batch->case_count == 0) return FORGE_GPU_OK;
+        CHECK(cuCtxSetCurrent(module->context));
+
+        size_t count = batch->case_count;
+        DeviceBuffer calldata(count * batch->calldata_stride);
+        DeviceBuffer calldata_sizes(count * sizeof(uint32_t));
+        DeviceBuffer memory(count * batch->memory_capacity);
+        DeviceBuffer results(count * batch->result_size);
+        if (batch->calldata_stride != 0) {
+            CHECK(cuMemcpyHtoD(calldata.pointer, batch->calldata, count * batch->calldata_stride));
+        }
+        CHECK(cuMemcpyHtoD(calldata_sizes.pointer, batch->calldata_sizes, count * sizeof(uint32_t)));
+
+        int minimum_grid = 0;
+        int block = 0;
+        CHECK(cuOccupancyMaxPotentialBlockSize(&minimum_grid, &block, module->kernel, nullptr, 0, 0));
+        unsigned grid = (batch->case_count + block - 1) / block;
+        uint32_t calldata_stride = batch->calldata_stride;
+        uint32_t case_count = batch->case_count;
+        uint32_t memory_capacity = batch->memory_capacity;
+        void* arguments[] = {&calldata.pointer, &calldata_stride, &calldata_sizes.pointer, &case_count,
+                             &memory.pointer,   &memory_capacity, &results.pointer};
+        CHECK(cuLaunchKernel(module->kernel, grid, 1, 1, block, 1, 1, 0, nullptr, arguments, nullptr));
+        CHECK(cuCtxSynchronize());
+        CHECK(cuMemcpyDtoH(batch->results, results.pointer, count * batch->result_size));
+        return FORGE_GPU_OK;
+    } catch (const std::exception& exception) {
+        return fail(exception, error, error_capacity);
+    }
+}
+
+extern "C" void forge_gpu_module_destroy(ForgeGpuModule* module) { delete module; }
