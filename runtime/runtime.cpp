@@ -25,11 +25,17 @@ struct ForgeGpuModule {
 
 namespace {
 
+struct OutOfMemory : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 void check(CUresult result, const char* call) {
     if (result == CUDA_SUCCESS) return;
     const char* message = nullptr;
     cuGetErrorString(result, &message);
-    throw std::runtime_error(std::string(call) + ": " + (message ? message : "unknown CUDA error"));
+    std::string text = std::string(call) + ": " + (message ? message : "unknown CUDA error");
+    if (result == CUDA_ERROR_OUT_OF_MEMORY) throw OutOfMemory(text);
+    throw std::runtime_error(text);
 }
 
 void check(nvrtcResult result, const char* call) {
@@ -141,6 +147,19 @@ extern "C" int forge_gpu_module_load(const uint8_t* cubin, size_t cubin_size, Fo
     }
 }
 
+extern "C" int forge_gpu_module_memory(ForgeGpuModule* module, size_t* free_bytes, uint32_t* case_size, char* error,
+                                       size_t error_capacity) {
+    try {
+        CHECK(cuCtxSetCurrent(module->context));
+        size_t total = 0;
+        CHECK(cuMemGetInfo(free_bytes, &total));
+        *case_size = module->case_size;
+        return FORGE_GPU_OK;
+    } catch (const std::exception& exception) {
+        return fail(exception, error, error_capacity);
+    }
+}
+
 extern "C" int forge_gpu_module_launch(ForgeGpuModule* module, const ForgeGpuBatch* batch, char* error,
                                        size_t error_capacity) {
     try {
@@ -174,6 +193,9 @@ extern "C" int forge_gpu_module_launch(ForgeGpuModule* module, const ForgeGpuBat
         CHECK(cuCtxSynchronize());
         CHECK(cuMemcpyDtoH(batch->results, results.pointer, count * batch->result_size));
         return FORGE_GPU_OK;
+    } catch (const OutOfMemory& exception) {
+        fail(exception, error, error_capacity);
+        return FORGE_GPU_OUT_OF_MEMORY;
     } catch (const std::exception& exception) {
         return fail(exception, error, error_capacity);
     }

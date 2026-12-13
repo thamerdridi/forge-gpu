@@ -19,6 +19,9 @@ const OUTPUT_CAPACITY: usize = 256;
 /// Private EVM memory bound of each case, shared by its call frames. A case that needs more is
 /// replayed on the CPU.
 const MEMORY_CAPACITY: u32 = 8192;
+/// Device memory left free when sizing a batch, for the stack, the module and the driver.
+const MEMORY_RESERVE: u64 = 256 << 20;
+const OUT_OF_MEMORY: c_int = 2;
 pub const STATUS_RETURN: u32 = 1;
 pub const STATUS_REVERT: u32 = 2;
 
@@ -91,6 +94,13 @@ unsafe extern "C" {
         cubin: *const u8,
         cubin_size: usize,
         module: *mut *mut RawModule,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> c_int;
+    fn forge_gpu_module_memory(
+        module: *mut RawModule,
+        free_bytes: *mut usize,
+        case_size: *mut u32,
         error: *mut c_char,
         error_capacity: usize,
     ) -> c_int;
@@ -206,7 +216,32 @@ impl Module {
         Ok(Self(module))
     }
 
-    /// Runs one case per calldata. Every case starts from `world`, see `Snapshot::world`.
+    /// The number of cases with calldata of up to `calldata_stride` bytes that fit in free
+    /// device memory after the reserve.
+    pub fn capacity(&self, calldata_stride: usize) -> Result<u64> {
+        let mut free = 0;
+        let mut case_size = 0;
+        let mut error = vec![0 as c_char; ERROR_CAPACITY];
+        let status = unsafe {
+            forge_gpu_module_memory(
+                self.0,
+                &mut free,
+                &mut case_size,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        check(status, &error)?;
+        let per_case = case_size as u64
+            + MEMORY_CAPACITY as u64
+            + size_of::<CaseResult>() as u64
+            + calldata_stride as u64
+            + 4;
+        Ok(((free as u64).saturating_sub(MEMORY_RESERVE) / per_case).max(1))
+    }
+
+    /// Runs one case per calldata. Every case starts from `world`, see `Snapshot::world`. When
+    /// the device cannot allocate the batch, runs the same cases again in two halves.
     pub fn run(&self, world: &[u8], calldata: &[Bytes]) -> Result<Vec<CaseResult>> {
         let stride = calldata.iter().map(|case| case.len()).max().unwrap_or(0);
         let mut packed = vec![0; stride * calldata.len()];
@@ -235,6 +270,12 @@ impl Module {
         let mut error = vec![0 as c_char; ERROR_CAPACITY];
         let status =
             unsafe { forge_gpu_module_launch(self.0, &batch, error.as_mut_ptr(), error.len()) };
+        if status == OUT_OF_MEMORY && calldata.len() > 1 {
+            let (first, second) = calldata.split_at(calldata.len() / 2);
+            let mut results = self.run(world, first)?;
+            results.extend(self.run(world, second)?);
+            return Ok(results);
+        }
         check(status, &error)?;
         Ok(results)
     }
@@ -274,5 +315,29 @@ mod tests {
         assert!(Module::cached(&source, &directory).unwrap().1);
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A batch far beyond device memory runs in smaller launches with the same results.
+    #[test]
+    fn oversized_batch_splits_on_out_of_memory() {
+        let source = format!(
+            "{}\n__device__ void forge_gpu_test(Context& ctx) {{ evm_return(ctx, word_zero(), word_from_u32(ctx.calldata[0])); }}\n__device__ bool run_contract(Context& ctx) {{ return false; }}\n",
+            include_str!("../runtime/evm.cuh")
+        );
+        let module = Module::compile(&source).unwrap();
+        let count = 1 << 20;
+        assert!(module.capacity(1).unwrap() < count);
+        let calldata: Vec<Bytes> = (0..count)
+            .map(|index| Bytes::from(vec![(index % 33) as u8]))
+            .collect();
+        let world = vec![0u8; 13 * 32];
+        let results = module.run(&world, &calldata).unwrap();
+        assert_eq!(results.len(), calldata.len());
+        for (index, result) in results.iter().enumerate() {
+            assert_eq!(
+                (result.status, result.output_size),
+                (STATUS_RETURN, (index % 33) as u32)
+            );
+        }
     }
 }

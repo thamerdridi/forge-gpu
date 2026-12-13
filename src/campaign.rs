@@ -113,6 +113,11 @@ pub fn run(
     let decoder = &project.runner.revert_decoder;
     let max_rejects = project.runner.tcfg.config.fuzz.max_test_rejects;
     let mut next_id = 0u64;
+    let stride = 4 + 32 * function.inputs.len();
+    let batch = match &module {
+        Some(module) => batch.min(module.capacity(stride)?),
+        None => batch,
+    };
     while report.accepted < runs && report.rejected_too_many.is_none() {
         let count = (runs - report.accepted).min(batch);
         let calldata: Vec<Bytes> = (next_id..next_id + count)

@@ -143,7 +143,13 @@ async fn main() -> eyre::Result<()> {
                         }
                     };
                     let report = campaign::run(
-                        &project, &fixture, &contracts, function, &generator, runs, 65_536,
+                        &project,
+                        &fixture,
+                        &contracts,
+                        function,
+                        &generator,
+                        runs,
+                        1 << 20,
                     )?;
                     let passed = report.failures.is_empty() && report.rejected_too_many.is_none();
                     failed |= !passed;
