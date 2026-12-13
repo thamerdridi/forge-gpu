@@ -93,8 +93,8 @@ async fn main() -> eyre::Result<()> {
         } => {
             let deployed = project.deployed_yul(&contract)?;
             let module = gpu::Module::compile(&translate::translate(&deployed, selector)?)?;
-            let results = module.run(&calldata)?;
             let fixture = project.setup(&contract)?;
+            let results = module.run(&fixture.snapshot().world(), &calldata)?;
             for (case, result) in calldata.into_iter().zip(results) {
                 let gpu = result.verdict(&project.runner.revert_decoder);
                 let forge = project.replay(&fixture, case.clone())?;

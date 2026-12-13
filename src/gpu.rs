@@ -6,7 +6,7 @@ use eyre::{Result, bail};
 use foundry_evm::{decode::RevertDecoder, revm::interpreter::InstructionResult};
 use std::ffi::{CStr, CString, c_char, c_int};
 
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 const ERROR_CAPACITY: usize = 16 * 1024;
 /// Matches `OUTPUT_CAPACITY` in runtime/evm.cuh.
 const OUTPUT_CAPACITY: usize = 256;
@@ -50,6 +50,8 @@ struct Batch {
     calldata_stride: u32,
     memory_capacity: u32,
     result_size: u32,
+    world_size: u32,
+    world: *const u8,
     calldata: *const u8,
     calldata_sizes: *const u32,
     results: *mut CaseResult,
@@ -101,8 +103,8 @@ impl Module {
         Ok(Self(module))
     }
 
-    /// Runs one case per calldata.
-    pub fn run(&self, calldata: &[Bytes]) -> Result<Vec<CaseResult>> {
+    /// Runs one case per calldata. Every case starts from `world`, see `Snapshot::world`.
+    pub fn run(&self, world: &[u8], calldata: &[Bytes]) -> Result<Vec<CaseResult>> {
         let stride = calldata.iter().map(|case| case.len()).max().unwrap_or(0);
         let mut packed = vec![0; stride * calldata.len()];
         for (index, case) in calldata.iter().enumerate() {
@@ -121,6 +123,8 @@ impl Module {
             calldata_stride: stride.try_into()?,
             memory_capacity: MEMORY_CAPACITY,
             result_size: size_of::<CaseResult>() as u32,
+            world_size: world.len().try_into()?,
+            world: world.as_ptr(),
             calldata: packed.as_ptr(),
             calldata_sizes: sizes.as_ptr(),
             results: results.as_mut_ptr(),

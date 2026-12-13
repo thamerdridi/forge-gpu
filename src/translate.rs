@@ -80,6 +80,23 @@ const BUILTINS: &[Builtin] = &[
     context("return", 2, 0),
     context("revert", 2, 0),
     context("stop", 0, 0),
+    context("sload", 1, 1),
+    context("sstore", 2, 0),
+    context("address", 0, 1),
+    context("caller", 0, 1),
+    context("origin", 0, 1),
+    context("timestamp", 0, 1),
+    context("number", 0, 1),
+    context("chainid", 0, 1),
+    context("basefee", 0, 1),
+    context("coinbase", 0, 1),
+    context("gaslimit", 0, 1),
+    context("prevrandao", 0, 1),
+    context("gasprice", 0, 1),
+    context("balance", 1, 1),
+    context("selfbalance", 0, 1),
+    context("extcodesize", 1, 1),
+    context("extcodehash", 1, 1),
 ];
 
 pub fn translate(deployed: &Object, selector: Selector) -> Result<String> {
@@ -476,7 +493,7 @@ mod tests {
             // Shorter than a selector.
             bytes!("6b60a8"),
         ];
-        let results = module.run(&calldata).unwrap();
+        let results = module.run(&fixture.snapshot().world(), &calldata).unwrap();
         for (case, result) in calldata.into_iter().zip(results) {
             let expected = project.replay(&fixture, case).unwrap();
             assert_eq!(
@@ -486,7 +503,7 @@ mod tests {
         }
         // Any other selector goes to CPU replay.
         let other = bytes!("40bcb0ea" "0000000000000000000000000000000000000000000000000000000000000001" "0000000000000000000000000000000000000000000000000000000000000002");
-        let results = module.run(&[other]).unwrap();
+        let results = module.run(&fixture.snapshot().world(), &[other]).unwrap();
         assert_eq!(results[0].verdict(&project.runner.revert_decoder), None);
     }
 
@@ -531,7 +548,7 @@ mod tests {
                     }
                 }
             }
-            let results = module.run(&calldata).unwrap();
+            let results = module.run(&fixture.snapshot().world(), &calldata).unwrap();
             for (case, result) in calldata.into_iter().zip(results) {
                 let expected = project.call(&fixture, case).unwrap();
                 assert!(!expected.reverted);
@@ -583,7 +600,66 @@ mod tests {
                 calldata.push(Bytes::from(valid));
             }
         }
-        let results = module.run(&calldata).unwrap();
+        let results = module.run(&fixture.snapshot().world(), &calldata).unwrap();
+        let mut on_gpu = 0;
+        for (case, result) in calldata.iter().zip(results) {
+            if result.status != STATUS_RETURN && result.status != STATUS_REVERT {
+                continue;
+            }
+            let expected = project.call(&fixture, case.clone()).unwrap();
+            let status = if expected.reverted {
+                STATUS_REVERT
+            } else {
+                STATUS_RETURN
+            };
+            assert_eq!(
+                (result.status, result.output()),
+                (status, expected.result.as_ref())
+            );
+            on_gpu += 1;
+        }
+        assert!(on_gpu * 2 > calldata.len());
+    }
+
+    /// Writes over a base set by setUp, explicit zero writes, writes beyond the overlay
+    /// capacity and every environment builtin.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn storage_matches_the_evm() {
+        let project = Project::load(Path::new("fixtures/arithmetic"))
+            .await
+            .unwrap();
+        let (_, contract) = project.test_contract("StorageTest").unwrap();
+        let function = &contract.abi.function("testFuzz_Storage").unwrap()[0];
+        let deployed = project.deployed_yul("StorageTest").unwrap();
+        let module = Module::compile(&translate(&deployed, function.selector()).unwrap()).unwrap();
+        let fixture = project.setup("StorageTest").unwrap();
+        let alice_slot = keccak256(
+            [
+                U256::from(0xA11CE).to_be_bytes::<32>(),
+                U256::from(1).to_be_bytes::<32>(),
+            ]
+            .concat(),
+        );
+        let mut calldata = Vec::new();
+        for amount in [0u64, 1, 3, 1000, 1001, 1100, 1199] {
+            for slot in [
+                U256::ZERO,
+                U256::from(1),
+                alice_slot.into(),
+                U256::from(0x1005),
+                U256::MAX,
+            ] {
+                for writes in [0u64, 5, 28, 29, 30, 39] {
+                    let arguments = [
+                        DynSolValue::Uint(U256::from(amount), 256),
+                        DynSolValue::Uint(slot, 256),
+                        DynSolValue::Uint(U256::from(writes), 256),
+                    ];
+                    calldata.push(Bytes::from(function.abi_encode_input(&arguments).unwrap()));
+                }
+            }
+        }
+        let results = module.run(&fixture.snapshot().world(), &calldata).unwrap();
         let mut on_gpu = 0;
         for (case, result) in calldata.iter().zip(results) {
             if result.status != STATUS_RETURN && result.status != STATUS_REVERT {

@@ -17,6 +17,7 @@ enum Status : u32 {
 };
 
 #define OUTPUT_CAPACITY 256
+#define STORAGE_CAPACITY 32
 
 struct CaseResult {
     u32 status;
@@ -24,7 +25,45 @@ struct CaseResult {
     u8 output[OUTPUT_CAPACITY];
 };
 
+struct Account {
+    Word address;
+    Word balance;
+    Word nonce;
+    Word code_hash;
+    Word code_size;
+};
+
+struct StorageEntry {
+    Word address;
+    Word slot;
+    Word value;
+};
+
+// The immutable post-setup world. Accounts sorted by address and storage sorted by address and
+// slot follow the header.
+struct World {
+    Word address;
+    Word caller;
+    Word origin;
+    Word timestamp;
+    Word number;
+    Word chain_id;
+    Word base_fee;
+    Word coinbase;
+    Word gas_limit;
+    Word prevrandao;
+    Word gas_price;
+    Word account_count;
+    Word storage_count;
+};
+
 struct Context {
+    const World* world;
+    Word address;
+    Word caller;
+    // Writes of this case. An entry hides the base value of its key, also when it holds zero.
+    StorageEntry overlay[STORAGE_CAPACITY];
+    u32 overlay_count;
     const u8* calldata;
     u32 calldata_size;
     u8* memory;
@@ -447,13 +486,110 @@ __device__ void evm_return(Context& ctx, Word offset, Word size) { finish(ctx, S
 __device__ void evm_revert(Context& ctx, Word offset, Word size) { finish(ctx, STATUS_REVERT, offset, size); }
 __device__ void evm_stop(Context& ctx) { halt(ctx, STATUS_RETURN); }
 
+__device__ Word address_of(Word value) {
+    value.limb[5] = value.limb[6] = value.limb[7] = 0;
+    return value;
+}
+
+__device__ const Account* find_account(const Context& ctx, const Word& address) {
+    const Account* accounts = (const Account*)(ctx.world + 1);
+    u32 count = ctx.world->account_count.limb[0];
+    u32 low = 0;
+    u32 high = count;
+    while (low < high) {
+        u32 middle = (low + high) / 2;
+        if (less_than(accounts[middle].address, address)) low = middle + 1;
+        else high = middle;
+    }
+    return low < count && is_equal(accounts[low].address, address) ? &accounts[low] : nullptr;
+}
+
+__device__ Word base_storage(const Context& ctx, const Word& address, const Word& slot) {
+    const StorageEntry* storage =
+        (const StorageEntry*)((const Account*)(ctx.world + 1) + ctx.world->account_count.limb[0]);
+    u32 count = ctx.world->storage_count.limb[0];
+    u32 low = 0;
+    u32 high = count;
+    while (low < high) {
+        u32 middle = (low + high) / 2;
+        const StorageEntry& entry = storage[middle];
+        bool before = less_than(entry.address, address) ||
+                      (is_equal(entry.address, address) && less_than(entry.slot, slot));
+        if (before) low = middle + 1;
+        else high = middle;
+    }
+    bool found = low < count && is_equal(storage[low].address, address) && is_equal(storage[low].slot, slot);
+    return found ? storage[low].value : word_zero();
+}
+
+__device__ int find_overlay(const Context& ctx, const Word& slot) {
+    for (u32 index = 0; index < ctx.overlay_count; ++index) {
+        if (is_equal(ctx.overlay[index].address, ctx.address) && is_equal(ctx.overlay[index].slot, slot)) return index;
+    }
+    return -1;
+}
+
+__device__ void evm_sload(Context& ctx, Word slot, Word& result) {
+    int index = find_overlay(ctx, slot);
+    result = index >= 0 ? ctx.overlay[index].value : base_storage(ctx, ctx.address, slot);
+}
+
+__device__ void evm_sstore(Context& ctx, Word slot, Word value) {
+    int index = find_overlay(ctx, slot);
+    if (index < 0) {
+        if (ctx.overlay_count == STORAGE_CAPACITY) {
+            halt(ctx, STATUS_OVERFLOW);
+            return;
+        }
+        index = ctx.overlay_count++;
+        ctx.overlay[index].address = ctx.address;
+        ctx.overlay[index].slot = slot;
+    }
+    ctx.overlay[index].value = value;
+}
+
+__device__ void evm_address(Context& ctx, Word& result) { result = ctx.address; }
+__device__ void evm_caller(Context& ctx, Word& result) { result = ctx.caller; }
+__device__ void evm_origin(Context& ctx, Word& result) { result = ctx.world->origin; }
+__device__ void evm_timestamp(Context& ctx, Word& result) { result = ctx.world->timestamp; }
+__device__ void evm_number(Context& ctx, Word& result) { result = ctx.world->number; }
+__device__ void evm_chainid(Context& ctx, Word& result) { result = ctx.world->chain_id; }
+__device__ void evm_basefee(Context& ctx, Word& result) { result = ctx.world->base_fee; }
+__device__ void evm_coinbase(Context& ctx, Word& result) { result = ctx.world->coinbase; }
+__device__ void evm_gaslimit(Context& ctx, Word& result) { result = ctx.world->gas_limit; }
+__device__ void evm_prevrandao(Context& ctx, Word& result) { result = ctx.world->prevrandao; }
+__device__ void evm_gasprice(Context& ctx, Word& result) { result = ctx.world->gas_price; }
+
+__device__ void evm_balance(Context& ctx, Word address, Word& result) {
+    const Account* account = find_account(ctx, address_of(address));
+    result = account ? account->balance : word_zero();
+}
+
+__device__ void evm_selfbalance(Context& ctx, Word& result) { evm_balance(ctx, ctx.address, result); }
+
+__device__ void evm_extcodesize(Context& ctx, Word address, Word& result) {
+    const Account* account = find_account(ctx, address_of(address));
+    result = account ? account->code_size : word_zero();
+}
+
+// Zero for a missing or empty account (EIP-1052 with the EIP-161 definition of empty).
+__device__ void evm_extcodehash(Context& ctx, Word address, Word& result) {
+    const Account* account = find_account(ctx, address_of(address));
+    bool empty = !account || (is_zero(account->balance) && is_zero(account->nonce) && is_zero(account->code_size));
+    result = empty ? word_zero() : account->code_hash;
+}
+
 __device__ void forge_gpu_test(Context& ctx);
 
-extern "C" __global__ void forge_gpu_kernel(const u8* calldata, u32 calldata_stride, const u32* calldata_sizes,
+extern "C" __global__ void forge_gpu_kernel(const World* world, const u8* calldata, u32 calldata_stride, const u32* calldata_sizes,
                                             u32 case_count, u8* memory, u32 memory_capacity, CaseResult* results) {
     u32 index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= case_count) return;
     Context ctx;
+    ctx.world = world;
+    ctx.address = world->address;
+    ctx.caller = world->caller;
+    ctx.overlay_count = 0;
     ctx.calldata = calldata + (u64)index * calldata_stride;
     ctx.calldata_size = calldata_sizes[index];
     ctx.memory = memory + (u64)index * memory_capacity;

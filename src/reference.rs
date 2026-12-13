@@ -31,6 +31,7 @@ pub struct Project {
 pub struct Fixture {
     pub executor: Executor,
     pub address: Address,
+    pub sender: Address,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -191,7 +192,11 @@ impl Project {
         {
             executor.setup(None, address, Some(&runner.revert_decoder))?;
         }
-        Ok(Fixture { executor, address })
+        Ok(Fixture {
+            executor,
+            address,
+            sender,
+        })
     }
 
     /// Runs one call from the test sender on an isolated copy of the post-setup state.
@@ -232,10 +237,8 @@ impl Project {
 impl Fixture {
     pub fn snapshot(&self) -> Snapshot {
         let env = self.executor.env();
-        let accounts = self
-            .executor
-            .backend()
-            .mem_db()
+        let database = self.executor.backend().mem_db();
+        let accounts = database
             .cache
             .accounts
             .iter()
@@ -247,10 +250,15 @@ impl Fixture {
                     .map(|(slot, value)| (*slot, *value))
                     .collect();
                 let info = &account.info;
+                let code = info
+                    .code
+                    .as_ref()
+                    .or_else(|| database.cache.contracts.get(&info.code_hash));
                 let account = Account {
                     balance: info.balance,
                     nonce: info.nonce,
                     code_hash: info.code_hash,
+                    code_size: code.map_or(0, |code| code.len()),
                     storage,
                 };
                 (*address, account)
@@ -258,6 +266,7 @@ impl Fixture {
             .collect();
         Snapshot {
             test_address: self.address,
+            sender: self.sender,
             accounts,
             cfg: env.evm_env.cfg_env.clone(),
             block: env.evm_env.block_env.clone(),

@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define FORGE_GPU_SCHEMA_VERSION 1
+#define FORGE_GPU_SCHEMA_VERSION 2
 #define FORGE_GPU_OK 0
 #define FORGE_GPU_ERROR 1
 
@@ -21,6 +21,8 @@ typedef struct ForgeGpuBatch {
     uint32_t calldata_stride;
     uint32_t memory_capacity;
     uint32_t result_size;
+    uint32_t world_size;
+    const uint8_t* world;
     const uint8_t* calldata;
     const uint32_t* calldata_sizes;
     uint8_t* results;

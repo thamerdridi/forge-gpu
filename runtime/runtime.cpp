@@ -103,6 +103,8 @@ extern "C" int forge_gpu_module_launch(ForgeGpuModule* module, const ForgeGpuBat
         CHECK(cuCtxSetCurrent(module->context));
 
         size_t count = batch->case_count;
+        DeviceBuffer world(batch->world_size);
+        CHECK(cuMemcpyHtoD(world.pointer, batch->world, batch->world_size));
         DeviceBuffer calldata(count * batch->calldata_stride);
         DeviceBuffer calldata_sizes(count * sizeof(uint32_t));
         DeviceBuffer memory(count * batch->memory_capacity);
@@ -119,7 +121,7 @@ extern "C" int forge_gpu_module_launch(ForgeGpuModule* module, const ForgeGpuBat
         uint32_t calldata_stride = batch->calldata_stride;
         uint32_t case_count = batch->case_count;
         uint32_t memory_capacity = batch->memory_capacity;
-        void* arguments[] = {&calldata.pointer, &calldata_stride, &calldata_sizes.pointer, &case_count,
+        void* arguments[] = {&world.pointer, &calldata.pointer, &calldata_stride, &calldata_sizes.pointer, &case_count,
                              &memory.pointer,   &memory_capacity, &results.pointer};
         CHECK(cuLaunchKernel(module->kernel, grid, 1, 1, block, 1, 1, 0, nullptr, arguments, nullptr));
         CHECK(cuCtxSynchronize());
