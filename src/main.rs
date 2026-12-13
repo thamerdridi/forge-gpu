@@ -8,6 +8,7 @@ mod yul;
 
 use alloy_primitives::{Bytes, Selector, U256};
 use clap::{Parser, Subcommand};
+use eyre::OptionExt;
 use foundry_common::TestFunctionExt;
 use std::path::PathBuf;
 
@@ -42,6 +43,17 @@ enum Command {
         /// Replay every GPU case on the CPU and count disagreements.
         #[arg(long)]
         validate: bool,
+    },
+    /// Regenerate one case of a report from its manifest and run it through Forge.
+    Reproduce {
+        /// Report written by `test --report`.
+        #[arg(long)]
+        report: PathBuf,
+        /// Test key in the report, for example `test/Vault.t.sol:VaultTest:testFuzz_Deposit(uint256,address)`.
+        #[arg(long)]
+        test: String,
+        #[arg(long)]
+        case: u64,
     },
     /// List fuzz tests with their selectors.
     List,
@@ -239,6 +251,7 @@ async fn main() -> eyre::Result<()> {
                     "forge_gpu": env!("CARGO_PKG_VERSION"),
                     "foundry": "v1.5.1",
                     "generator_version": inputs::GENERATOR_VERSION,
+                    "dictionary_weight": config.fuzz.dictionary.dictionary_weight,
                     "seed": seed,
                     "runs": runs,
                     "validate": validate,
@@ -250,6 +263,61 @@ async fn main() -> eyre::Result<()> {
                 std::fs::write(path, serde_json::to_vec_pretty(&manifest)?)?;
             }
             if failed {
+                std::process::exit(1);
+            }
+        }
+        Command::Reproduce { report, test, case } => {
+            let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(report)?)?;
+            if manifest["generator_version"] != inputs::GENERATOR_VERSION {
+                eyre::bail!("the report was written by another generator version");
+            }
+            let entry = &manifest["tests"][&test];
+            let contract = entry["contract"]
+                .as_str()
+                .ok_or_eyre("test not found in the report")?;
+            let fixture = project.setup(contract)?;
+            if entry["fingerprint"] != serde_json::json!(fixture.snapshot().fingerprint()?) {
+                eyre::bail!("the post-setup state differs from the report");
+            }
+            let dictionary = campaign::dictionary(&fixture);
+            if entry["dictionary_hash"] != serde_json::json!(campaign::dictionary_hash(&dictionary))
+            {
+                eyre::bail!("the dictionary differs from the report");
+            }
+            let (_, test_contract) = project.test_contract(contract)?;
+            let function = test_contract
+                .abi
+                .functions()
+                .find(|function| serde_json::json!(function.signature()) == entry["signature"])
+                .ok_or_eyre("test function not found")?;
+            let generator = inputs::Generator::new(
+                function,
+                serde_json::from_value(manifest["seed"].clone())?,
+                &test,
+                dictionary,
+                serde_json::from_value(manifest["dictionary_weight"].clone())?,
+            )?;
+            let calldata = generator.calldata(case);
+            let recorded = entry["failures"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|failure| failure["id"] == case);
+            if let Some(failure) = recorded
+                && failure["calldata"] != serde_json::json!(calldata)
+            {
+                eyre::bail!("the regenerated calldata differs from the report");
+            }
+            let verdict = project.replay(&fixture, calldata.clone())?;
+            println!("calldata {calldata}");
+            println!("forge {verdict:?}");
+            if let Some(failure) = recorded
+                && verdict
+                    != reference::Verdict::Fail(
+                        failure["reason"].as_str().unwrap_or_default().to_string(),
+                    )
+            {
+                println!("the report recorded: {}", failure["reason"]);
                 std::process::exit(1);
             }
         }
