@@ -71,12 +71,14 @@ impl Generator {
     pub fn calldata(&self, id: u64) -> Bytes {
         let mut calldata = self.selector.to_vec();
         for (index, parameter) in self.parameters.iter().enumerate() {
-            calldata.extend_from_slice(&self.value(parameter, id, index as u32).to_be_bytes::<32>());
+            calldata
+                .extend_from_slice(&self.value(parameter, id, index as u32).to_be_bytes::<32>());
         }
         Bytes::from(calldata)
     }
 
-    /// Draw 0 picks the source, draws 1 and 2 give a full random word.
+    /// Draw 0 picks the source, draws 1 and 2 give a full random word. Half of the random words
+    /// keep only a random number of low bits, so small values are common.
     fn value(&self, parameter: &DynSolType, id: u64, argument: u32) -> U256 {
         let draw = |index| philox([id as u32, (id >> 32) as u32, argument, index], self.key);
         let choice = draw(0);
@@ -89,9 +91,14 @@ impl Generator {
             boundaries[(pick % boundaries.len() as u64) as usize]
         } else {
             let limbs: Vec<u32> = [draw(1), draw(2)].concat();
-            U256::from_limbs(std::array::from_fn(|index| {
+            let random = U256::from_limbs(std::array::from_fn(|index| {
                 limbs[2 * index] as u64 | (limbs[2 * index + 1] as u64) << 32
-            }))
+            }));
+            if choice[3] & 1 == 0 {
+                random
+            } else {
+                random >> ((choice[3] >> 1) % 256)
+            }
         };
         coerce(parameter, value)
     }
@@ -101,11 +108,23 @@ fn boundaries(parameter: &DynSolType) -> Vec<U256> {
     match parameter {
         DynSolType::Uint(bits) => {
             let max = U256::MAX >> (256 - bits);
-            vec![U256::ZERO, U256::from(1), U256::from(2), max - U256::from(1), max]
+            vec![
+                U256::ZERO,
+                U256::from(1),
+                U256::from(2),
+                max - U256::from(1),
+                max,
+            ]
         }
         DynSolType::Int(bits) => {
             let min = U256::from(1) << (bits - 1);
-            vec![U256::ZERO, U256::from(1), U256::MAX, min, min - U256::from(1)]
+            vec![
+                U256::ZERO,
+                U256::from(1),
+                U256::MAX,
+                min,
+                min - U256::from(1),
+            ]
         }
         _ => vec![U256::ZERO, U256::from(1), U256::MAX],
     }
@@ -152,16 +171,18 @@ mod tests {
 
     #[test]
     fn calldata_is_canonical() {
-        let function = Function::parse(
-            "f(uint128 a, int8 b, address c, bool d, bytes4 e, int256 f, uint8 g)",
-        )
-        .unwrap();
+        let function =
+            Function::parse("f(uint128 a, int8 b, address c, bool d, bytes4 e, int256 f, uint8 g)")
+                .unwrap();
         let dictionary = vec![U256::MAX, U256::from(0xA11CE)];
         let generator = Generator::new(&function, U256::from(1), "T:f", dictionary, 40).unwrap();
         for id in 0..10_000 {
             let calldata = generator.calldata(id);
             let values = function.abi_decode_input(&calldata[4..]).unwrap();
-            assert_eq!(function.abi_encode_input(&values).unwrap(), calldata.to_vec());
+            assert_eq!(
+                function.abi_encode_input(&values).unwrap(),
+                calldata.to_vec()
+            );
         }
     }
 }

@@ -1,3 +1,4 @@
+mod campaign;
 mod gpu;
 mod inputs;
 mod reference;
@@ -5,7 +6,7 @@ mod snapshot;
 mod translate;
 mod yul;
 
-use alloy_primitives::{Bytes, Selector};
+use alloy_primitives::{Bytes, Selector, U256};
 use clap::{Parser, Subcommand};
 use foundry_common::TestFunctionExt;
 use std::path::PathBuf;
@@ -21,6 +22,24 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run fuzz campaigns on the GPU and report every failing case.
+    Test {
+        /// Only test contracts whose name contains this text.
+        #[arg(long)]
+        match_contract: Option<String>,
+        /// Only test functions whose name contains this text.
+        #[arg(long)]
+        match_test: Option<String>,
+        /// Accepted cases per test. Defaults to the fuzz runs of the project.
+        #[arg(long)]
+        runs: Option<u64>,
+        /// Defaults to the fuzz seed of the project, else to a seed from the clock.
+        #[arg(long)]
+        seed: Option<U256>,
+        /// Write every report, with every failing case, to this JSON file.
+        #[arg(long)]
+        report: Option<PathBuf>,
+    },
     /// List fuzz tests with their selectors.
     List,
     /// Run setup and print the fingerprint of the resulting snapshot.
@@ -58,6 +77,126 @@ async fn main() -> eyre::Result<()> {
     let cli = Cli::parse();
     let project = reference::Project::load(&cli.root).await?;
     match cli.command {
+        Command::Test {
+            match_contract,
+            match_test,
+            runs,
+            seed,
+            report: report_path,
+        } => {
+            let config = &project.runner.tcfg.config;
+            let runs = runs.unwrap_or(config.fuzz.runs as u64);
+            let seed = seed.or(config.fuzz.seed).unwrap_or_else(|| {
+                U256::from(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos(),
+                )
+            });
+            println!("seed {seed}");
+            let mut failed = false;
+            let mut reports = serde_json::Map::new();
+            for (artifact, contract) in &project.runner.contracts {
+                if match_contract
+                    .as_ref()
+                    .is_some_and(|name| !artifact.name.contains(name.as_str()))
+                {
+                    continue;
+                }
+                let functions: Vec<_> = contract
+                    .abi
+                    .functions()
+                    .filter(|function| function.is_fuzz_test())
+                    .filter(|function| {
+                        match_test
+                            .as_ref()
+                            .is_none_or(|name| function.name.contains(name.as_str()))
+                    })
+                    .collect();
+                if functions.is_empty() {
+                    continue;
+                }
+                println!("{}", artifact.identifier());
+                let fixture = match project.setup(&artifact.name) {
+                    Ok(fixture) => fixture,
+                    Err(error) => {
+                        println!("  [SKIP] setup: {error}");
+                        continue;
+                    }
+                };
+                let contracts = project.contracts(&fixture)?;
+                let dictionary = campaign::dictionary(&fixture);
+                for function in functions {
+                    let signature = function.signature();
+                    let generator = match inputs::Generator::new(
+                        function,
+                        seed,
+                        &format!("{}:{signature}", artifact.identifier()),
+                        dictionary.clone(),
+                        config.fuzz.dictionary.dictionary_weight,
+                    ) {
+                        Ok(generator) => generator,
+                        Err(error) => {
+                            println!("  [SKIP] {signature}: {error}, run it with forge");
+                            continue;
+                        }
+                    };
+                    let report = campaign::run(
+                        &project, &fixture, &contracts, function, &generator, runs, 65_536,
+                    )?;
+                    let passed = report.failures.is_empty() && report.rejected_too_many.is_none();
+                    failed |= !passed;
+                    println!(
+                        "  [{}] {signature} runs {} rejects {} gpu {} fallbacks {} failures {} (compile {:.2?}, gpu {:.2?}, replay {:.2?})",
+                        if passed { "PASS" } else { "FAIL" },
+                        report.accepted,
+                        report.rejected,
+                        report.on_gpu,
+                        report.fallbacks,
+                        report.failures.len(),
+                        report.compile_time,
+                        report.gpu_time,
+                        report.replay_time,
+                    );
+                    if let Some(reason) = &report.cpu_only {
+                        println!(
+                            "    cpu only: {}",
+                            reason.lines().next().unwrap_or_default()
+                        );
+                    }
+                    if let Some(allowed) = report.rejected_too_many {
+                        println!("    `vm.assume` rejected too many inputs ({allowed} allowed)");
+                    }
+                    if !report.mismatches.is_empty() {
+                        println!(
+                            "    gpu verdicts not confirmed by forge, case ids {:?}",
+                            report.mismatches
+                        );
+                    }
+                    for failure in report.failures.iter().take(5) {
+                        println!(
+                            "    case {} {}; args=[{}] calldata={}",
+                            failure.id, failure.reason, failure.arguments, failure.calldata
+                        );
+                    }
+                    if report.failures.len() > 5 {
+                        println!("    {} more failing cases", report.failures.len() - 5);
+                    }
+                    reports.insert(
+                        format!("{}:{signature}", artifact.identifier()),
+                        serde_json::to_value(&report)?,
+                    );
+                }
+            }
+            if let Some(path) = report_path {
+                let manifest = serde_json::json!({ "seed": seed, "runs": runs, "tests": reports });
+                std::fs::write(path, serde_json::to_vec_pretty(&manifest)?)?;
+            }
+            if failed {
+                std::process::exit(1);
+            }
+        }
         Command::List => {
             for (artifact, contract) in &project.runner.contracts {
                 for function in contract
@@ -86,7 +225,10 @@ async fn main() -> eyre::Result<()> {
         Command::Translate { contract, selector } => {
             let fixture = project.setup(&contract)?;
             let contracts = project.contracts(&fixture)?;
-            print!("{}", translate::translate(&contracts, fixture.address, selector)?);
+            print!(
+                "{}",
+                translate::translate(&contracts, fixture.address, selector)?
+            );
         }
         Command::Compare {
             contract,

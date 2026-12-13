@@ -151,9 +151,15 @@ pub fn translate(contracts: &[Contract], test: Address, selector: Selector) -> R
             translator.function(name, &mut declarations, &mut definitions)?;
         }
         if is_test {
-            writeln!(entries, "__device__ void forge_gpu_test(Context& ctx)\n{body}")?;
+            writeln!(
+                entries,
+                "__device__ void forge_gpu_test(Context& ctx)\n{body}"
+            )?;
         } else {
-            writeln!(entries, "__device__ void contract_{index}(Context& ctx)\n{body}")?;
+            writeln!(
+                entries,
+                "__device__ void contract_{index}(Context& ctx)\n{body}"
+            )?;
             let address = word_of(U256::from_be_slice(contract.address.as_slice()));
             writeln!(
                 dispatch,
@@ -350,7 +356,10 @@ impl<'a> Translator<'a> {
             match &case.value {
                 CaseValue::Default(_) => default = Some(&case.body),
                 CaseValue::Literal(literal) => {
-                    if dispatcher && self.selector.is_some() && Some(number(literal)?) != self.selector {
+                    if dispatcher
+                        && self.selector.is_some()
+                        && Some(number(literal)?) != self.selector
+                    {
                         continue;
                     }
                     writeln!(out, "if (is_equal({value}, {}))", word(literal)?)?;
@@ -594,7 +603,8 @@ mod tests {
         }
         // testFuzz_AssumeNonZero(0, 1) is rejected through vm.assume on the device.
         let assume = Selector::from([0x40, 0xbc, 0xb0, 0xea]);
-        let module = Module::compile(&translate(&contracts, fixture.address, assume).unwrap()).unwrap();
+        let module =
+            Module::compile(&translate(&contracts, fixture.address, assume).unwrap()).unwrap();
         let calldata: [Bytes; 3] = [
             bytes!("40bcb0ea" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000001"),
             bytes!("40bcb0ea" "0000000000000000000000000000000000000000000000000000000000000001" "0000000000000000000000000000000000000000000000000000000000000002"),
@@ -817,16 +827,24 @@ mod tests {
         let mut try_deposits = Vec::new();
         for amount in amounts {
             for receiver in receivers {
-                let arguments = [DynSolValue::Uint(amount, 256), DynSolValue::Address(receiver)];
+                let arguments = [
+                    DynSolValue::Uint(amount, 256),
+                    DynSolValue::Address(receiver),
+                ];
                 deposits.push(Bytes::from(deposit.abi_encode_input(&arguments).unwrap()));
             }
             let arguments = [DynSolValue::Uint(amount, 256)];
-            try_deposits.push(Bytes::from(try_deposit.abi_encode_input(&arguments).unwrap()));
+            try_deposits.push(Bytes::from(
+                try_deposit.abi_encode_input(&arguments).unwrap(),
+            ));
         }
         let world = fixture.snapshot().world();
         for (function, calldata) in [(deposit, deposits), (try_deposit, try_deposits)] {
             let source = translate(&contracts, fixture.address, function.selector()).unwrap();
-            let results = Module::compile(&source).unwrap().run(&world, &calldata).unwrap();
+            let results = Module::compile(&source)
+                .unwrap()
+                .run(&world, &calldata)
+                .unwrap();
             for (case, result) in calldata.into_iter().zip(results) {
                 let expected = project.call(&fixture, case.clone()).unwrap();
                 let status = if expected.reverted {
@@ -875,7 +893,11 @@ mod tests {
         let mut pranks = Vec::new();
         let mut scopes = Vec::new();
         for who in addresses {
-            for mode in [0u64, 1, 2, 3, 4, 8].map(U256::from).into_iter().chain([U256::MAX]) {
+            for mode in [0u64, 1, 2, 3, 4, 8]
+                .map(U256::from)
+                .into_iter()
+                .chain([U256::MAX])
+            {
                 let arguments = [DynSolValue::Address(who), DynSolValue::Uint(mode, 256)];
                 pranks.push(Bytes::from(prank.abi_encode_input(&arguments).unwrap()));
             }
@@ -893,7 +915,10 @@ mod tests {
         let world = fixture.snapshot().world();
         for (function, calldata) in [(prank, pranks), (scope, scopes)] {
             let source = translate(&contracts, fixture.address, function.selector()).unwrap();
-            let results = Module::compile(&source).unwrap().run(&world, &calldata).unwrap();
+            let results = Module::compile(&source)
+                .unwrap()
+                .run(&world, &calldata)
+                .unwrap();
             for (case, result) in calldata.into_iter().zip(results) {
                 let expected = project.call(&fixture, case.clone()).unwrap();
                 let status = if expected.reverted {
