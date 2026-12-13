@@ -83,17 +83,22 @@ async fn main() -> eyre::Result<()> {
             println!("{:?}", project.replay(&fixture, calldata)?);
         }
         Command::Translate { contract, selector } => {
-            let deployed = project.deployed_yul(&contract)?;
-            print!("{}", translate::translate(&deployed, selector)?);
+            let fixture = project.setup(&contract)?;
+            let contracts = project.contracts(&fixture)?;
+            print!("{}", translate::translate(&contracts, fixture.address, selector)?);
         }
         Command::Compare {
             contract,
             selector,
             calldata,
         } => {
-            let deployed = project.deployed_yul(&contract)?;
-            let module = gpu::Module::compile(&translate::translate(&deployed, selector)?)?;
             let fixture = project.setup(&contract)?;
+            let contracts = project.contracts(&fixture)?;
+            let module = gpu::Module::compile(&translate::translate(
+                &contracts,
+                fixture.address,
+                selector,
+            )?)?;
             let results = module.run(&fixture.snapshot().world(), &calldata)?;
             for (case, result) in calldata.into_iter().zip(results) {
                 let gpu = result.verdict(&project.runner.revert_decoder);

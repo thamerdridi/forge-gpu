@@ -3,15 +3,18 @@
 use crate::reference::Verdict;
 use alloy_primitives::Bytes;
 use eyre::{Result, bail};
-use foundry_evm::{decode::RevertDecoder, revm::interpreter::InstructionResult};
+use foundry_evm::{
+    constants::MAGIC_ASSUME, decode::RevertDecoder, revm::interpreter::InstructionResult,
+};
 use std::ffi::{CStr, CString, c_char, c_int};
 
 const SCHEMA_VERSION: u32 = 2;
 const ERROR_CAPACITY: usize = 16 * 1024;
 /// Matches `OUTPUT_CAPACITY` in runtime/evm.cuh.
 const OUTPUT_CAPACITY: usize = 256;
-/// Private EVM memory bound of each case. A case that needs more is replayed on the CPU.
-const MEMORY_CAPACITY: u32 = 1024;
+/// Private EVM memory bound of each case, shared by its call frames. A case that needs more is
+/// replayed on the CPU.
+const MEMORY_CAPACITY: u32 = 8192;
 pub const STATUS_RETURN: u32 = 1;
 pub const STATUS_REVERT: u32 = 2;
 
@@ -34,6 +37,7 @@ impl CaseResult {
         let output = self.output();
         match self.status {
             STATUS_RETURN => Some(Verdict::Pass),
+            STATUS_REVERT if output == MAGIC_ASSUME => Some(Verdict::Reject),
             STATUS_REVERT => {
                 let reason = decoder.maybe_decode(output, Some(InstructionResult::Revert));
                 Some(Verdict::Fail(reason.unwrap_or_default()))

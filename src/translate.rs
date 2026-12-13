@@ -1,9 +1,9 @@
-//! Translates the optimized Yul of one test into CUDA C++.
+//! Translates the optimized Yul of one test and of the contracts it calls into CUDA C++.
 
 use crate::yul::{
     Block, Case, CaseValue, Expression, FunctionDefinition, Literal, Object, Statement,
 };
-use alloy_primitives::{Selector, U256};
+use alloy_primitives::{Address, Selector, U256};
 use eyre::{Result, bail};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,6 +13,7 @@ use std::{
 
 const PRELUDE: &str = include_str!("../runtime/evm.cuh");
 const HALT_CHECK: &str = "if (ctx.halted) return;\n";
+const UNSUPPORTED: &str = "{ evm_unsupported(ctx); return; }\n";
 
 /// A Yul builtin with its argument and return counts. A context builtin reads or changes the
 /// case context and can halt the case. Every other builtin is pure and returns one word.
@@ -97,29 +98,71 @@ const BUILTINS: &[Builtin] = &[
     context("selfbalance", 0, 1),
     context("extcodesize", 1, 1),
     context("extcodehash", 1, 1),
+    context("pop", 1, 0),
+    context("invalid", 0, 0),
+    context("log0", 2, 0),
+    context("log1", 3, 0),
+    context("log2", 4, 0),
+    context("log3", 5, 0),
+    context("log4", 6, 0),
+    context("returndatasize", 0, 1),
+    context("returndatacopy", 3, 0),
+    // The translator drops the leading gas() argument of calls.
+    context("call", 6, 1),
+    context("staticcall", 5, 1),
 ];
 
-pub fn translate(deployed: &Object, selector: Selector) -> Result<String> {
-    let mut functions = BTreeMap::new();
-    collect_functions(&deployed.code.block, &mut functions)?;
-    let mut translator = Translator {
-        selector: U256::from_be_slice(selector.as_slice()),
-        functions,
-        queued: BTreeSet::new(),
-        pending: Vec::new(),
-        temporaries: 0,
-        labels: 0,
-        loops: Vec::new(),
-    };
-    let mut body = String::new();
-    translator.block(&deployed.code.block, &mut body)?;
+/// A deployed contract of the post-setup state.
+pub struct Contract {
+    pub address: Address,
+    pub object: Object,
+    /// Immutable values read from the deployed code, by AST id.
+    pub immutables: BTreeMap<String, U256>,
+}
+
+/// The test contract runs only the case of `selector`. Every other contract runs its full
+/// dispatcher when a call reaches its address.
+pub fn translate(contracts: &[Contract], test: Address, selector: Selector) -> Result<String> {
+    if !contracts.iter().any(|contract| contract.address == test) {
+        bail!("test contract not found in the post-setup state");
+    }
     let mut declarations = String::new();
     let mut definitions = String::new();
-    while let Some(name) = translator.pending.pop() {
-        translator.function(name, &mut declarations, &mut definitions)?;
+    let mut entries = String::new();
+    let mut dispatch = String::new();
+    for (index, contract) in contracts.iter().enumerate() {
+        let is_test = contract.address == test;
+        let mut functions = BTreeMap::new();
+        collect_functions(&contract.object.code.block, &mut functions)?;
+        let mut translator = Translator {
+            selector: is_test.then(|| U256::from_be_slice(selector.as_slice())),
+            immutables: &contract.immutables,
+            prefix: format!("f{index}"),
+            functions,
+            queued: BTreeSet::new(),
+            pending: Vec::new(),
+            temporaries: 0,
+            labels: 0,
+            loops: Vec::new(),
+        };
+        let mut body = String::new();
+        translator.block(&contract.object.code.block, &mut body)?;
+        while let Some(name) = translator.pending.pop() {
+            translator.function(name, &mut declarations, &mut definitions)?;
+        }
+        if is_test {
+            writeln!(entries, "__device__ void forge_gpu_test(Context& ctx)\n{body}")?;
+        } else {
+            writeln!(entries, "__device__ void contract_{index}(Context& ctx)\n{body}")?;
+            let address = word_of(U256::from_be_slice(contract.address.as_slice()));
+            writeln!(
+                dispatch,
+                "if (is_equal(ctx.address, {address})) {{ contract_{index}(ctx); return true; }}"
+            )?;
+        }
     }
     Ok(format!(
-        "{PRELUDE}\n{declarations}\n{definitions}\n__device__ void forge_gpu_test(Context& ctx)\n{body}"
+        "{PRELUDE}\n{declarations}\n{definitions}\n{entries}\n__device__ bool run_contract(Context& ctx) {{\n{dispatch}return false;\n}}\n"
     ))
 }
 
@@ -157,7 +200,9 @@ fn collect_functions<'a>(
 }
 
 struct Translator<'a> {
-    selector: U256,
+    selector: Option<U256>,
+    immutables: &'a BTreeMap<String, U256>,
+    prefix: String,
     functions: BTreeMap<&'a str, &'a FunctionDefinition>,
     queued: BTreeSet<&'a str>,
     pending: Vec<&'a str>,
@@ -189,7 +234,7 @@ impl<'a> Translator<'a> {
             )
             .collect::<Vec<_>>()
             .join(", ");
-        let signature = format!("__device__ void {}({parameters})", function_name(name));
+        let signature = format!("__device__ void {}({parameters})", self.function_name(name));
         writeln!(declarations, "{signature};")?;
         writeln!(definitions, "{signature} {{")?;
         for output in &function.return_variables {
@@ -305,7 +350,7 @@ impl<'a> Translator<'a> {
             match &case.value {
                 CaseValue::Default(_) => default = Some(&case.body),
                 CaseValue::Literal(literal) => {
-                    if dispatcher && number(literal)? != self.selector {
+                    if dispatcher && self.selector.is_some() && Some(number(literal)?) != self.selector {
                         continue;
                     }
                     writeln!(out, "if (is_equal({value}, {}))", word(literal)?)?;
@@ -314,8 +359,8 @@ impl<'a> Translator<'a> {
                 }
             }
         }
-        if dispatcher {
-            out.push_str("{ evm_unsupported(ctx); return; }\n");
+        if dispatcher && self.selector.is_some() {
+            out.push_str(UNSUPPORTED);
         } else if let Some(body) = default {
             self.block(body, out)?;
         } else {
@@ -352,13 +397,36 @@ impl<'a> Translator<'a> {
             bail!("expected a Yul function call");
         };
         let name = name.name.as_str();
+        if name == "loadimmutable" {
+            let [Expression::YulLiteral(Literal { value: id, .. })] = arguments.as_slice() else {
+                bail!("invalid loadimmutable");
+            };
+            let Some(value) = self.immutables.get(id) else {
+                bail!("immutable {id} not found in the deployed code");
+            };
+            writeln!(out, "{} = {};", outputs[0], word_of(*value))?;
+            return Ok(());
+        }
+        let arguments = match (name, arguments.split_first()) {
+            ("call" | "staticcall", Some((first, rest))) if is_gas(first) => rest,
+            ("call" | "staticcall", _) => {
+                out.push_str(UNSUPPORTED);
+                return Ok(());
+            }
+            _ => arguments.as_slice(),
+        };
+        let builtin = BUILTINS.iter().find(|builtin| builtin.name == name);
+        if builtin.is_none() && !self.functions.contains_key(name) {
+            out.push_str(UNSUPPORTED);
+            return Ok(());
+        }
         // Yul evaluates arguments from right to left.
         let mut values = Vec::new();
         for argument in arguments.iter().rev() {
             values.push(self.expression(argument, out)?);
         }
         values.reverse();
-        if let Some(builtin) = BUILTINS.iter().find(|builtin| builtin.name == name) {
+        if let Some(builtin) = builtin {
             if values.len() != builtin.arguments || outputs.len() != builtin.returns {
                 bail!("invalid arity for Yul builtin {name}");
             }
@@ -375,7 +443,8 @@ impl<'a> Translator<'a> {
             } else {
                 writeln!(out, "{} = evm_{name}({});", outputs[0], values.join(", "))?;
             }
-        } else if let Some(function) = self.functions.get(name) {
+        } else {
+            let function = self.functions[name];
             if values.len() != function.parameters.len()
                 || outputs.len() != function.return_variables.len()
             {
@@ -390,15 +459,22 @@ impl<'a> Translator<'a> {
             writeln!(
                 out,
                 "{}({});",
-                function_name(name),
+                self.function_name(name),
                 arguments.collect::<Vec<_>>().join(", ")
             )?;
             out.push_str(HALT_CHECK);
-        } else {
-            bail!("unsupported Yul builtin {name}");
         }
         Ok(())
     }
+
+    fn function_name(&self, name: &str) -> String {
+        format!("{}_{}", self.prefix, escape(name))
+    }
+}
+
+/// Matches `gas()`. Without gas metering the translator forwards all gas to every call.
+fn is_gas(expression: &Expression) -> bool {
+    matches!(expression, Expression::YulFunctionCall { function_name, arguments } if function_name.name == "gas" && arguments.is_empty())
 }
 
 /// Matches `shr(224, calldataload(0))`.
@@ -430,18 +506,35 @@ fn number(literal: &Literal) -> Result<U256> {
     match literal.kind.as_str() {
         "number" => Ok(U256::from_str(&literal.value)?),
         "bool" => Ok(U256::from(literal.value == "true")),
+        // A string literal is its bytes, left aligned in the word.
+        "string" => {
+            let bytes = match &literal.hex_value {
+                Some(hex) => alloy_primitives::hex::decode(hex)?,
+                None => literal.value.as_bytes().to_vec(),
+            };
+            if bytes.len() > 32 {
+                bail!("Yul string literal longer than 32 bytes");
+            }
+            let mut word = [0u8; 32];
+            word[..bytes.len()].copy_from_slice(&bytes);
+            Ok(U256::from_be_bytes(word))
+        }
         kind => bail!("unsupported Yul literal kind {kind}"),
     }
 }
 
 fn word(literal: &Literal) -> Result<String> {
-    let limbs: Vec<_> = number(literal)?
+    Ok(word_of(number(literal)?))
+}
+
+fn word_of(value: U256) -> String {
+    let limbs: Vec<_> = value
         .as_limbs()
         .iter()
         .flat_map(|limb| [*limb as u32, (*limb >> 32) as u32])
         .map(|limb| format!("{limb:#x}u"))
         .collect();
-    Ok(format!("word({})", limbs.join(", ")))
+    format!("word({})", limbs.join(", "))
 }
 
 /// Escapes a Yul identifier into a unique C++ identifier.
@@ -453,10 +546,6 @@ fn escape(name: &str) -> String {
 
 fn variable(name: &str) -> String {
     format!("v_{}", escape(name))
-}
-
-fn function_name(name: &str) -> String {
-    format!("f_{}", escape(name))
 }
 
 #[cfg(test)]
@@ -475,10 +564,11 @@ mod tests {
         let project = Project::load(Path::new("fixtures/arithmetic"))
             .await
             .unwrap();
-        let deployed = project.deployed_yul("ArithmeticTest").unwrap();
-        let source = translate(&deployed, Selector::from([0x6b, 0x60, 0xa8, 0x58])).unwrap();
-        let module = Module::compile(&source).unwrap();
         let fixture = project.setup("ArithmeticTest").unwrap();
+        let contracts = project.contracts(&fixture).unwrap();
+        let selector = Selector::from([0x6b, 0x60, 0xa8, 0x58]);
+        let source = translate(&contracts, fixture.address, selector).unwrap();
+        let module = Module::compile(&source).unwrap();
         let calldata: [Bytes; 6] = [
             // testFuzz_CheckedAdd(1, 2)
             bytes!("6b60a858" "0000000000000000000000000000000000000000000000000000000000000001" "0000000000000000000000000000000000000000000000000000000000000002"),
@@ -501,8 +591,24 @@ mod tests {
                 Some(expected)
             );
         }
+        // testFuzz_AssumeNonZero(0, 1) is rejected through vm.assume on the device.
+        let assume = Selector::from([0x40, 0xbc, 0xb0, 0xea]);
+        let module = Module::compile(&translate(&contracts, fixture.address, assume).unwrap()).unwrap();
+        let calldata: [Bytes; 3] = [
+            bytes!("40bcb0ea" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000001"),
+            bytes!("40bcb0ea" "0000000000000000000000000000000000000000000000000000000000000001" "0000000000000000000000000000000000000000000000000000000000000002"),
+            bytes!("40bcb0ea" "00000000000000000000000000000000ffffffffffffffffffffffffffffffff" "0000000000000000000000000000000000000000000000000000000000000001"),
+        ];
+        let results = module.run(&fixture.snapshot().world(), &calldata).unwrap();
+        for (case, result) in calldata.into_iter().zip(results) {
+            let expected = project.replay(&fixture, case).unwrap();
+            assert_eq!(
+                result.verdict(&project.runner.revert_decoder),
+                Some(expected)
+            );
+        }
         // Any other selector goes to CPU replay.
-        let other = bytes!("40bcb0ea" "0000000000000000000000000000000000000000000000000000000000000001" "0000000000000000000000000000000000000000000000000000000000000002");
+        let other = bytes!("6b60a858" "0000000000000000000000000000000000000000000000000000000000000001" "0000000000000000000000000000000000000000000000000000000000000002");
         let results = module.run(&fixture.snapshot().world(), &[other]).unwrap();
         assert_eq!(results[0].verdict(&project.runner.revert_decoder), None);
     }
@@ -512,8 +618,8 @@ mod tests {
         let project = Project::load(Path::new("fixtures/arithmetic"))
             .await
             .unwrap();
-        let deployed = project.deployed_yul("OpcodesTest").unwrap();
         let fixture = project.setup("OpcodesTest").unwrap();
+        let contracts = project.contracts(&fixture).unwrap();
         let values = [
             U256::ZERO,
             U256::from(1),
@@ -538,7 +644,8 @@ mod tests {
             "testFuzz_Memory(uint256,uint256,uint256)",
         ] {
             let selector = Selector::from_slice(&keccak256(signature)[..4]);
-            let module = Module::compile(&translate(&deployed, selector).unwrap()).unwrap();
+            let source = translate(&contracts, fixture.address, selector).unwrap();
+            let module = Module::compile(&source).unwrap();
             let mut calldata = Vec::new();
             for first in values {
                 for second in values {
@@ -568,9 +675,10 @@ mod tests {
             .unwrap();
         let (_, contract) = project.test_contract("DynamicTest").unwrap();
         let function = &contract.abi.function("testFuzz_Dynamic").unwrap()[0];
-        let deployed = project.deployed_yul("DynamicTest").unwrap();
-        let module = Module::compile(&translate(&deployed, function.selector()).unwrap()).unwrap();
         let fixture = project.setup("DynamicTest").unwrap();
+        let contracts = project.contracts(&fixture).unwrap();
+        let source = translate(&contracts, fixture.address, function.selector()).unwrap();
+        let module = Module::compile(&source).unwrap();
         let mut calldata = Vec::new();
         for data_length in [0u8, 1, 31, 32, 33, 64, 100] {
             for values_length in [0, 1, 2, 5, 20] {
@@ -630,9 +738,10 @@ mod tests {
             .unwrap();
         let (_, contract) = project.test_contract("StorageTest").unwrap();
         let function = &contract.abi.function("testFuzz_Storage").unwrap()[0];
-        let deployed = project.deployed_yul("StorageTest").unwrap();
-        let module = Module::compile(&translate(&deployed, function.selector()).unwrap()).unwrap();
         let fixture = project.setup("StorageTest").unwrap();
+        let contracts = project.contracts(&fixture).unwrap();
+        let source = translate(&contracts, fixture.address, function.selector()).unwrap();
+        let module = Module::compile(&source).unwrap();
         let alice_slot = keccak256(
             [
                 U256::from(0xA11CE).to_be_bytes::<32>(),
@@ -678,5 +787,61 @@ mod tests {
             on_gpu += 1;
         }
         assert!(on_gpu * 2 > calldata.len());
+    }
+
+    /// Calls through a test, a vault and a token, with reverts after token writes, rollback under
+    /// try/catch, an immutable, logs and vm.assume.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn calls_match_the_evm() {
+        let project = Project::load(Path::new("fixtures/arithmetic"))
+            .await
+            .unwrap();
+        let (_, contract) = project.test_contract("VaultTest").unwrap();
+        let fixture = project.setup("VaultTest").unwrap();
+        let contracts = project.contracts(&fixture).unwrap();
+        assert_eq!(contracts.len(), 3);
+        let amounts = [0u64, 1, 12, 13, 26, 500, 999, 1000, 1001]
+            .map(U256::from)
+            .into_iter()
+            .chain([U256::MAX]);
+        let receivers = [
+            Address::ZERO,
+            fixture.address,
+            contracts[0].address,
+            Address::repeat_byte(0xbe),
+        ];
+        let deposit = &contract.abi.function("testFuzz_Deposit").unwrap()[0];
+        let try_deposit = &contract.abi.function("testFuzz_TryDeposit").unwrap()[0];
+        let mut deposits = Vec::new();
+        let mut try_deposits = Vec::new();
+        for amount in amounts {
+            for receiver in receivers {
+                let arguments = [DynSolValue::Uint(amount, 256), DynSolValue::Address(receiver)];
+                deposits.push(Bytes::from(deposit.abi_encode_input(&arguments).unwrap()));
+            }
+            let arguments = [DynSolValue::Uint(amount, 256)];
+            try_deposits.push(Bytes::from(try_deposit.abi_encode_input(&arguments).unwrap()));
+        }
+        let world = fixture.snapshot().world();
+        for (function, calldata) in [(deposit, deposits), (try_deposit, try_deposits)] {
+            let source = translate(&contracts, fixture.address, function.selector()).unwrap();
+            let results = Module::compile(&source).unwrap().run(&world, &calldata).unwrap();
+            for (case, result) in calldata.into_iter().zip(results) {
+                let expected = project.call(&fixture, case.clone()).unwrap();
+                let status = if expected.reverted {
+                    STATUS_REVERT
+                } else {
+                    STATUS_RETURN
+                };
+                assert_eq!(
+                    (result.status, result.output()),
+                    (status, expected.result.as_ref())
+                );
+                assert_eq!(
+                    result.verdict(&project.runner.revert_decoder),
+                    Some(project.replay(&fixture, case).unwrap())
+                );
+            }
+        }
     }
 }

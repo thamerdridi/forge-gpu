@@ -15,6 +15,7 @@ struct ForgeGpuModule {
     CUcontext context = nullptr;
     CUmodule module = nullptr;
     CUfunction kernel = nullptr;
+    uint32_t case_size = 0;
 
     ~ForgeGpuModule() {
         if (module) cuModuleUnload(module);
@@ -44,6 +45,9 @@ int fail(const std::exception& exception, char* error, size_t capacity) {
     }
     return FORGE_GPU_ERROR;
 }
+
+// Covers MAXIMUM_DEPTH nested frames in evm.cuh.
+constexpr size_t STACK_SIZE = 24 * 1024;
 
 struct Program {
     nvrtcProgram handle = nullptr;
@@ -88,6 +92,12 @@ extern "C" int forge_gpu_module_create(const char* source, ForgeGpuModule** out,
         CHECK(cuCtxSetCurrent(module->context));
         CHECK(cuModuleLoadData(&module->module, cubin.data()));
         CHECK(cuModuleGetFunction(&module->kernel, module->module, "forge_gpu_kernel"));
+        CUdeviceptr case_size = 0;
+        size_t case_size_bytes = 0;
+        CHECK(cuModuleGetGlobal(&case_size, &case_size_bytes, module->module, "forge_gpu_case_size"));
+        CHECK(cuMemcpyDtoH(&module->case_size, case_size, sizeof(uint32_t)));
+        // Nested calls recurse through run_contract, so the compiler cannot bound the stack.
+        CHECK(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, STACK_SIZE));
         *out = module.release();
         return FORGE_GPU_OK;
     } catch (const std::exception& exception) {
@@ -107,6 +117,7 @@ extern "C" int forge_gpu_module_launch(ForgeGpuModule* module, const ForgeGpuBat
         CHECK(cuMemcpyHtoD(world.pointer, batch->world, batch->world_size));
         DeviceBuffer calldata(count * batch->calldata_stride);
         DeviceBuffer calldata_sizes(count * sizeof(uint32_t));
+        DeviceBuffer cases(count * module->case_size);
         DeviceBuffer memory(count * batch->memory_capacity);
         DeviceBuffer results(count * batch->result_size);
         if (batch->calldata_stride != 0) {
@@ -121,8 +132,8 @@ extern "C" int forge_gpu_module_launch(ForgeGpuModule* module, const ForgeGpuBat
         uint32_t calldata_stride = batch->calldata_stride;
         uint32_t case_count = batch->case_count;
         uint32_t memory_capacity = batch->memory_capacity;
-        void* arguments[] = {&world.pointer, &calldata.pointer, &calldata_stride, &calldata_sizes.pointer, &case_count,
-                             &memory.pointer,   &memory_capacity, &results.pointer};
+        void* arguments[] = {&world.pointer,  &calldata.pointer, &calldata_stride, &calldata_sizes.pointer, &case_count,
+                             &cases.pointer,  &memory.pointer,   &memory_capacity, &results.pointer};
         CHECK(cuLaunchKernel(module->kernel, grid, 1, 1, block, 1, 1, 0, nullptr, arguments, nullptr));
         CHECK(cuCtxSynchronize());
         CHECK(cuMemcpyDtoH(batch->results, results.pointer, count * batch->result_size));

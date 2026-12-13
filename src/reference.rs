@@ -2,6 +2,7 @@
 
 use crate::{
     snapshot::{Account, Snapshot},
+    translate::Contract,
     yul,
 };
 use alloy_primitives::{Address, Bytes, U256, address};
@@ -50,11 +51,58 @@ impl Project {
             .ok_or_eyre("test contract not found")
     }
 
-    /// Returns the optimized Yul of the deployed test contract. The input mirrors the project's
-    /// solc input. The output selection names the contract, because solc 0.8.28 fails on a
-    /// wildcard IR AST selection when a source contains an interface.
-    pub fn deployed_yul(&self, contract_name: &str) -> Result<yul::Object> {
-        let (artifact, contract) = self.test_contract(contract_name)?;
+    /// Returns every account of the post-setup state whose code is a project artifact, with the
+    /// immutable values found in its code. Other accounts with code are left to CPU replay.
+    pub fn contracts(&self, fixture: &Fixture) -> Result<Vec<Contract>> {
+        let database = fixture.executor.backend().mem_db();
+        let mut contracts = Vec::new();
+        for (address, account) in &database.cache.accounts {
+            let info = &account.info;
+            let Some(code) = info
+                .code
+                .as_ref()
+                .or_else(|| database.cache.contracts.get(&info.code_hash))
+            else {
+                continue;
+            };
+            let code = code.original_bytes();
+            for (artifact, data) in self.runner.known_contracts.iter() {
+                let (Some(creation), Some(deployed), Some(references)) = (
+                    data.bytecode(),
+                    data.deployed_bytecode(),
+                    data.deployed_bytecode.as_ref(),
+                ) else {
+                    continue;
+                };
+                if deployed.len() != code.len() {
+                    continue;
+                }
+                let mut masked = code.to_vec();
+                let mut immutables = BTreeMap::new();
+                for (id, offsets) in &references.immutable_references {
+                    for offset in offsets {
+                        let range = offset.start as usize..(offset.start + offset.length) as usize;
+                        immutables.insert(id.clone(), U256::from_be_slice(&code[range.clone()]));
+                        masked[range.clone()].copy_from_slice(&deployed[range]);
+                    }
+                }
+                if masked == deployed.as_ref() {
+                    contracts.push(Contract {
+                        address: *address,
+                        object: self.deployed_yul(artifact, creation)?,
+                        immutables,
+                    });
+                    break;
+                }
+            }
+        }
+        Ok(contracts)
+    }
+
+    /// Returns the optimized Yul of a deployed artifact. The input mirrors the project's solc
+    /// input. The output selection names the contract, because solc 0.8.28 fails on a wildcard
+    /// IR AST selection when a source contains an interface.
+    fn deployed_yul(&self, artifact: &ArtifactId, creation: &Bytes) -> Result<yul::Object> {
         let config = &self.runner.tcfg.config;
         if !config.via_ir {
             bail!("GPU compilation requires via_ir, run this project with forge");
@@ -86,8 +134,8 @@ impl Project {
             .as_str()
             .unwrap_or_default()
             .parse()?;
-        if bytecode != contract.bytecode {
-            bail!("optimized Yul does not match the test artifact, run this contract with forge");
+        if bytecode != *creation {
+            bail!("optimized Yul does not match the artifact, run this contract with forge");
         }
         let object: yul::Object = serde_json::from_value(compiled["irOptimizedAst"].clone())?;
         object

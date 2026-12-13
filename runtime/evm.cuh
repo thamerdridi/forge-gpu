@@ -14,10 +14,17 @@ enum Status : u32 {
     STATUS_REVERT = 2,
     STATUS_OVERFLOW = 3,
     STATUS_UNSUPPORTED = 4,
+    // An exceptional halt. It fails a nested call with empty output. At the top level Forge
+    // reports the reason, so the case is replayed on the CPU.
+    STATUS_INVALID = 5,
 };
 
 #define OUTPUT_CAPACITY 256
 #define STORAGE_CAPACITY 32
+#define JOURNAL_CAPACITY 64
+#define RETURNDATA_CAPACITY 1024
+// Each nested frame takes about 3 KB of the device stack, see STACK_SIZE in runtime.cpp.
+#define MAXIMUM_DEPTH 4
 
 struct CaseResult {
     u32 status;
@@ -58,18 +65,39 @@ struct World {
     Word storage_count;
 };
 
-struct Context {
-    const World* world;
-    Word address;
-    Word caller;
+struct JournalEntry {
+    u32 index;
+    Word previous;
+};
+
+// State shared by every call frame of one case.
+struct Case {
     // Writes of this case. An entry hides the base value of its key, also when it holds zero.
     StorageEntry overlay[STORAGE_CAPACITY];
     u32 overlay_count;
+    // Previous values of overlay entries changed inside a nested call, for rollback.
+    JournalEntry journal[JOURNAL_CAPACITY];
+    u32 journal_count;
+    // Output of the last nested call. Only the frame that made the call reads it.
+    u8 returndata[RETURNDATA_CAPACITY];
+};
+
+extern "C" __device__ u32 forge_gpu_case_size = sizeof(Case);
+
+// One call frame. A nested frame uses the memory above the memory of its parent.
+struct Context {
+    const World* world;
+    Case* state;
+    Word address;
+    Word caller;
+    bool is_static;
+    u32 depth;
     const u8* calldata;
     u32 calldata_size;
     u8* memory;
     u32 memory_size;
     u32 memory_capacity;
+    u32 returndata_size;
     bool halted;
     u32 status;
     u32 output_offset;
@@ -523,29 +551,50 @@ __device__ Word base_storage(const Context& ctx, const Word& address, const Word
 }
 
 __device__ int find_overlay(const Context& ctx, const Word& slot) {
-    for (u32 index = 0; index < ctx.overlay_count; ++index) {
-        if (is_equal(ctx.overlay[index].address, ctx.address) && is_equal(ctx.overlay[index].slot, slot)) return index;
+    const Case& state = *ctx.state;
+    for (u32 index = 0; index < state.overlay_count; ++index) {
+        if (is_equal(state.overlay[index].address, ctx.address) && is_equal(state.overlay[index].slot, slot)) return index;
     }
     return -1;
 }
 
 __device__ void evm_sload(Context& ctx, Word slot, Word& result) {
     int index = find_overlay(ctx, slot);
-    result = index >= 0 ? ctx.overlay[index].value : base_storage(ctx, ctx.address, slot);
+    result = index >= 0 ? ctx.state->overlay[index].value : base_storage(ctx, ctx.address, slot);
 }
 
+// A new entry needs no journal entry: a rollback drops the entries above its checkpoint.
 __device__ void evm_sstore(Context& ctx, Word slot, Word value) {
+    if (ctx.is_static) {
+        halt(ctx, STATUS_INVALID);
+        return;
+    }
+    Case& state = *ctx.state;
     int index = find_overlay(ctx, slot);
     if (index < 0) {
-        if (ctx.overlay_count == STORAGE_CAPACITY) {
+        if (state.overlay_count == STORAGE_CAPACITY) {
             halt(ctx, STATUS_OVERFLOW);
             return;
         }
-        index = ctx.overlay_count++;
-        ctx.overlay[index].address = ctx.address;
-        ctx.overlay[index].slot = slot;
+        index = state.overlay_count++;
+        state.overlay[index].address = ctx.address;
+        state.overlay[index].slot = slot;
+    } else if (ctx.depth > 0) {
+        if (state.journal_count == JOURNAL_CAPACITY) {
+            halt(ctx, STATUS_OVERFLOW);
+            return;
+        }
+        state.journal[state.journal_count++] = {(u32)index, state.overlay[index].value};
     }
-    ctx.overlay[index].value = value;
+    state.overlay[index].value = value;
+}
+
+__device__ void rollback(Case& state, u32 overlay_count, u32 journal_count) {
+    while (state.journal_count > journal_count) {
+        const JournalEntry& entry = state.journal[--state.journal_count];
+        if (entry.index < overlay_count) state.overlay[entry.index].value = entry.previous;
+    }
+    state.overlay_count = overlay_count;
 }
 
 __device__ void evm_address(Context& ctx, Word& result) { result = ctx.address; }
@@ -579,26 +628,147 @@ __device__ void evm_extcodehash(Context& ctx, Word address, Word& result) {
     result = empty ? word_zero() : account->code_hash;
 }
 
+__device__ void evm_pop(Context& ctx, Word value) {}
+
+__device__ void evm_invalid(Context& ctx) { halt(ctx, STATUS_INVALID); }
+
+__device__ void emit_log(Context& ctx, const Word& offset, const Word& size) {
+    if (ctx.is_static) {
+        halt(ctx, STATUS_INVALID);
+        return;
+    }
+    u32 length, start;
+    if (memory_size_operand(ctx, size, length)) memory_range(ctx, offset, length, start);
+}
+
+__device__ void evm_log0(Context& ctx, Word offset, Word size) { emit_log(ctx, offset, size); }
+__device__ void evm_log1(Context& ctx, Word offset, Word size, Word) { emit_log(ctx, offset, size); }
+__device__ void evm_log2(Context& ctx, Word offset, Word size, Word, Word) { emit_log(ctx, offset, size); }
+__device__ void evm_log3(Context& ctx, Word offset, Word size, Word, Word, Word) { emit_log(ctx, offset, size); }
+__device__ void evm_log4(Context& ctx, Word offset, Word size, Word, Word, Word, Word) { emit_log(ctx, offset, size); }
+
+__device__ void evm_returndatasize(Context& ctx, Word& result) { result = word_from_u32(ctx.returndata_size); }
+
+__device__ void evm_returndatacopy(Context& ctx, Word destination, Word offset, Word size) {
+    u32 length, start;
+    if (!memory_size_operand(ctx, size, length)) return;
+    if (!fits_u32(offset) || (u64)offset.limb[0] + length > ctx.returndata_size) {
+        halt(ctx, STATUS_INVALID);
+        return;
+    }
+    if (!memory_range(ctx, destination, length, start)) return;
+    for (u32 index = 0; index < length; ++index) ctx.memory[start + index] = ctx.state->returndata[offset.limb[0] + index];
+}
+
+// Only vm.assume(bool). A false condition reverts with MAGIC_ASSUME, which Forge reads as a
+// rejected case when the test lets it bubble up.
+__device__ void cheatcode(Context& ctx) {
+    const u8 selector[4] = {0x4c, 0x63, 0xe5, 0x62};
+    bool known = ctx.calldata_size == 36;
+    for (int index = 0; known && index < 4; ++index) known = ctx.calldata[index] == selector[index];
+    Word condition;
+    evm_calldataload(ctx, word_from_u32(4), condition);
+    if (!known || less_than(word_from_u32(1), condition)) {
+        evm_unsupported(ctx);
+        return;
+    }
+    if (!is_zero(condition)) {
+        halt(ctx, STATUS_RETURN);
+        return;
+    }
+    const char magic[] = "FOUNDRY::ASSUME";
+    u32 start;
+    if (!memory_range(ctx, word_zero(), 15, start)) return;
+    for (u32 index = 0; index < 15; ++index) ctx.memory[index] = magic[index];
+    ctx.output_offset = 0;
+    ctx.output_size = 15;
+    halt(ctx, STATUS_REVERT);
+}
+
+// Runs the translated code of the contract at ctx.address. Returns false for an address without
+// translated code.
+__device__ bool run_contract(Context& ctx);
+
+__device__ void message_call(Context& ctx, Word address, Word value, Word input_offset, Word input_size,
+                             Word output_offset, Word output_size, bool is_static, Word& result) {
+    u32 input_length, input_start, output_length, output_start;
+    if (!memory_size_operand(ctx, input_size, input_length) || !memory_range(ctx, input_offset, input_length, input_start) ||
+        !memory_size_operand(ctx, output_size, output_length) ||
+        !memory_range(ctx, output_offset, output_length, output_start)) {
+        return;
+    }
+    address = address_of(address);
+    bool precompile = less_than(address, word_from_u32(0x12)) || is_equal(address, word_from_u32(0x100));
+    if (!is_zero(value) || precompile || ctx.depth + 1 == MAXIMUM_DEPTH) {
+        evm_unsupported(ctx);
+        return;
+    }
+    Case& state = *ctx.state;
+    Context child = {};
+    child.world = ctx.world;
+    child.state = ctx.state;
+    child.address = address;
+    child.caller = ctx.address;
+    child.is_static = ctx.is_static || is_static;
+    child.depth = ctx.depth + 1;
+    child.calldata = ctx.memory + input_start;
+    child.calldata_size = input_length;
+    child.memory = ctx.memory + ctx.memory_size;
+    child.memory_capacity = ctx.memory_capacity - ctx.memory_size;
+    child.status = STATUS_RETURN;
+    u32 overlay_count = state.overlay_count;
+    u32 journal_count = state.journal_count;
+    const Word cheatcode_address = word(0x5b1dd12du, 0x9d68f67fu, 0x626ff398u, 0xcfa91a80u, 0x7109709eu, 0, 0, 0);
+    if (is_equal(address, cheatcode_address)) {
+        cheatcode(child);
+    } else if (!run_contract(child)) {
+        const Account* account = find_account(ctx, address);
+        if (account && !is_zero(account->code_size)) evm_unsupported(child);
+    }
+    if (child.status != STATUS_RETURN && child.status != STATUS_REVERT && child.status != STATUS_INVALID) {
+        halt(ctx, child.status);
+        return;
+    }
+    u32 size = child.status == STATUS_INVALID ? 0 : child.output_size;
+    if (size > RETURNDATA_CAPACITY) {
+        halt(ctx, STATUS_OVERFLOW);
+        return;
+    }
+    for (u32 index = 0; index < size; ++index) state.returndata[index] = child.memory[child.output_offset + index];
+    ctx.returndata_size = size;
+    if (child.status != STATUS_RETURN) rollback(state, overlay_count, journal_count);
+    for (u32 index = 0; index < output_length && index < size; ++index) ctx.memory[output_start + index] = state.returndata[index];
+    result = word_from_u32(child.status == STATUS_RETURN);
+}
+
+__device__ void evm_call(Context& ctx, Word address, Word value, Word input_offset, Word input_size, Word output_offset,
+                         Word output_size, Word& result) {
+    message_call(ctx, address, value, input_offset, input_size, output_offset, output_size, false, result);
+}
+
+__device__ void evm_staticcall(Context& ctx, Word address, Word input_offset, Word input_size, Word output_offset,
+                               Word output_size, Word& result) {
+    message_call(ctx, address, word_zero(), input_offset, input_size, output_offset, output_size, true, result);
+}
+
 __device__ void forge_gpu_test(Context& ctx);
 
 extern "C" __global__ void forge_gpu_kernel(const World* world, const u8* calldata, u32 calldata_stride, const u32* calldata_sizes,
-                                            u32 case_count, u8* memory, u32 memory_capacity, CaseResult* results) {
+                                            u32 case_count, Case* cases, u8* memory, u32 memory_capacity, CaseResult* results) {
     u32 index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= case_count) return;
-    Context ctx;
+    Context ctx = {};
     ctx.world = world;
+    ctx.state = cases + index;
+    ctx.state->overlay_count = 0;
+    ctx.state->journal_count = 0;
     ctx.address = world->address;
     ctx.caller = world->caller;
-    ctx.overlay_count = 0;
     ctx.calldata = calldata + (u64)index * calldata_stride;
     ctx.calldata_size = calldata_sizes[index];
     ctx.memory = memory + (u64)index * memory_capacity;
-    ctx.memory_size = 0;
     ctx.memory_capacity = memory_capacity;
-    ctx.halted = false;
     ctx.status = STATUS_RETURN;
-    ctx.output_offset = 0;
-    ctx.output_size = 0;
     forge_gpu_test(ctx);
     CaseResult& result = results[index];
     if (ctx.output_size > OUTPUT_CAPACITY) ctx.status = STATUS_OVERFLOW;

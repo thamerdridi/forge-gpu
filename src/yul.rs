@@ -112,5 +112,9 @@ pub struct TypedName {
 #[derive(Deserialize)]
 pub struct Literal {
     pub kind: String,
+    #[serde(default)]
     pub value: String,
+    /// Bytes of a string literal, when solc emits them in hex.
+    #[serde(rename = "hexValue")]
+    pub hex_value: Option<String>,
 }
