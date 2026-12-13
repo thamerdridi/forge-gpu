@@ -30,7 +30,10 @@ cargo build --release
 
 ```sh
 # Run fuzz campaigns and report every failing case. Exit code 1 if a test fails.
-forge-gpu --root <project> test [--match-contract <text>] [--match-test <text>] [--runs <n>] [--seed <n>] [--report <file.json>]
+forge-gpu --root <project> test [--match-contract <text>] [--match-test <text>] [--runs <n>] [--seed <n>] [--report <file.json>] [--validate]
+
+# Regenerate one case of a report and run it through Forge.
+forge-gpu --root <project> reproduce --report <file.json> --test <test key> --case <id>
 
 # List fuzz tests with their selectors.
 forge-gpu --root <project> list
@@ -60,7 +63,21 @@ test/Vault.t.sol:VaultTest
 
 - `gpu`: cases with a GPU verdict.
 - `fallbacks`: cases that Forge ran because the GPU could not finish them.
-- A GPU verdict that Forge does not confirm is printed as a mismatch.
+- `[ERROR]`: Forge did not confirm a GPU verdict. The tool stops using the GPU for that test and Forge runs its remaining cases. The exit code is 1.
+
+### Validation
+
+A GPU pass or reject is final. Forge replays only GPU failures and fallbacks. `--validate` makes Forge replay every case and compare its verdict with the GPU verdict. Use it on a new project before you trust GPU passes. It runs at Forge speed.
+
+### Report and reproduction
+
+`--report` writes a JSON manifest with every failing case. It records:
+
+- tool, Foundry and generator versions, seed, run count, dictionary weight,
+- compile target, GPU name and driver version,
+- for each test: setup fingerprint, dictionary hash, solc settings, code hashes, module key, batch size, counts and failures with case ID, arguments, calldata and reason.
+
+`reproduce` rebuilds the calldata of a case from the manifest. It stops if the generator version, setup fingerprint, dictionary or saved calldata differ. Then it runs the case through Forge. The test key has the form `test/Vault.t.sol:VaultTest:testFuzz_Deposit(uint256,address)`.
 
 ## Supported
 
@@ -124,7 +141,7 @@ forge-gpu test --match-test testFuzz_TryDeposit --runs 1000000 --seed 1
 cargo test --release
 ```
 
-The tests compare GPU status, output and verdict with Forge on the fixtures in `fixtures/arithmetic`. They need a GPU.
+The tests compare GPU status, output and verdict with Forge on the fixtures in `fixtures/arithmetic`. `tests/reproduce.rs` runs the binary end to end: report, then reproduction by case ID. The tests need a GPU.
 
 ## Layout
 
@@ -133,7 +150,7 @@ The tests compare GPU status, output and verdict with Forge on the fixtures in `
 | `src/reference.rs` | Forge runner, setup, replay, contract discovery |
 | `src/translate.rs` | Yul to CUDA C++ |
 | `src/inputs.rs` | Philox calldata generator |
-| `src/campaign.rs` | Batches, replay, report |
+| `src/campaign.rs` | Batches, replay, validation, report |
 | `src/gpu.rs` | Rust side of the C ABI, module cache |
 | `runtime/evm.cuh` | Device EVM semantics |
 | `runtime/runtime.cpp` | NVRTC compile, module load, launch |
