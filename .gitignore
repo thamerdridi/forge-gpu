@@ -1,3 +1,4 @@
 /target
 fixtures/*/out
 fixtures/*/cache
+.claude
